@@ -1,0 +1,11 @@
+{
+  "name": "personal-ai-homelab-hyperframes-graphics",
+  "private": true,
+  "version": "1.0.0",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "hyperframes": "0.10.46"
+  }
+}

@@ -189,3 +189,24 @@ class OllamaServiceTests(SimpleTestCase):
         payload = json.loads(mock_urlopen.call_args.args[0].data.decode("utf-8"))
         self.assertEqual(payload["tools"], tools)
         self.assertEqual(payload["messages"][0]["role"], "system")
+
+    @patch("apps.assistant.services.ollama.build_opener")
+    def test_local_only_request_uses_schema_without_proxies_or_redirects(self, mock_build_opener):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({
+            "message": {"content": '{"suggestions":[]}'},
+        }).encode("utf-8")
+        mock_build_opener.return_value.open.return_value = response
+        service = OllamaService(local_only=True)
+        schema = {"type": "object"}
+        service.chat_messages([{"role": "user", "content": "test"}], response_format=schema)
+        handlers = mock_build_opener.call_args.args
+        self.assertEqual(handlers[0].proxies, {})
+        self.assertIsNone(handlers[1].redirect_request(None, None, 302, "", {}, "http://example.com"))
+        request = mock_build_opener.return_value.open.call_args.args[0]
+        self.assertEqual(json.loads(request.data)["format"], schema)
+
+    def test_local_only_rejects_non_loopback_or_credentialed_urls(self):
+        for url in ("http://example.com:11434", "https://localhost:11434", "http://user@localhost:11434"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                OllamaService(base_url=url, local_only=True)

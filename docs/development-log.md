@@ -1,5 +1,113 @@
 # Development Log
 
+### 2026-12-15 — Video Workflow and Target-PC Documentation
+**Area:** Video Editor / Documentation
+
+**Summary:**
+Documented the observed Video workflow and a pending Windows end-to-end checklist in the [README](../README.md#video-editor-windows-setup-and-manual-check) and [Video design](modules/video-editor-design.md).
+
+**Completed:**
+
+- Code inspected includes per-gameplay pairing, editable/reorderable clips, bounded text/optional vision drafts, explicit auto-approval and captured render snapshots. Pair metadata is a hint, not verified sync; manual editing remains AI-independent. No upload is performed.
+- Inspected the subsequently added validated FFmpeg render options: text-free silent arcade cards, video-only fades and vivid color, selected for manual or auto-approved rendering and frozen in snapshots. Remotion and HyperFrames remain unintegrated.
+- Documented migration duplicate handling, legacy renders, worker limitations, and the isolated, ephemeral preview. Remotion is not integrated; HyperFrames documentation URLs checked for this work were unverified.
+
+**Testing and verification:**
+
+- Runner reported, from `backend/`: `DJANGO_SECRET_KEY='synthetic-video-validation-key' ../.venv/bin/python manage.py test apps.video_editor apps.assistant --verbosity 2` passed 128 tests, 0 skipped, including generated FFmpeg render/decode and source-preservation checks.
+- Runner reported `DJANGO_SECRET_KEY='synthetic-video-validation-key' ../.venv/bin/python manage.py check` passed, and in-memory SQLite `call_command('makemigrations', check=True, dry_run=True)` found no changes. These checks were not independently rerun during documentation editing.
+- Video agent subsequently reported 6 focused preset tests passing, including an actual generated FFmpeg render, and 77 Video regression tests passing before the final test addition. Exact commands were not supplied; these results were not independently rerun. The earlier 128-test baseline predates the preset changes and is not a current full-suite result.
+
+**Known issues / deferred work:**
+
+- No real Ollama/Qwen, real recordings, Windows, accessibility or browser review was verified for this session. Timeline playback, mixed audio and graphics renderer integrations remain deferred. The project design's older Video status needs a separate sync.
+- A current combined suite after the preset changes remains unverified; rerun checks after the implementation settles.
+- The project template still describes frame AI analysis as future work and says every auto-approved draft queued a render, even when no suggestions were returned. These UI statements need a separate code decision.
+
+**Next steps:**
+
+- Follow the Windows checklist with a capable local model and owned or generated media; inspect jobs, output, error recovery and sync. Reconcile cross-domain documentation after the implementation settles.
+
+**Git status:**
+
+- Runner reported a dirty worktree with 17 tracked unstaged files, extensive untracked files and no staged files before these documentation edits; some changes predated this session. Fresh status/diffs were unavailable here. No staging, commit or push was performed during this documentation work.
+
+---
+
+### 2026-12-11 — Initial Local Ollama Video Draft
+**Area:** Video Editor / AI Drafting
+
+- Added a queued Ollama draft using existing source-timed gameplay and synced facecam transcript/audio evidence. The model receives no executable tools, media files, or frames; missing context is surfaced and oversized requests fail explicitly.
+- Added loopback-only requests with schema-constrained output, validation, persistent suggestions, and individual user acceptance before any clip is added. Drafting does not render automatically.
+- Added migration `video_editor.0005` and fake-provider tests. Ollama remains blocked on the Mac; real-model verification is pending on Windows.
+- Applied the migration locally; all 214 Django tests, migration checks, and system checks passed. Verified the draft controls load without invoking Ollama.
+- Gameplay/facecam audio mixing, additional sound tracks, timeline preview, reordering, and graphics remain separate work.
+
+---
+
+### 2026-12-11 — Local Audio Cues
+**Area:** Video Editor / Media Analysis
+
+- Added queued, local FFmpeg audio analysis with adjustable loud sample-peak and quiet RMS thresholds; adjacent one-second windows are merged into source-timed cues.
+- Persisted results for project-page review and future planning; failed reanalysis preserves previous results. Analysis fails explicitly if it would exceed 10,000 cues.
+- Added migration `video_editor.0004` and focused tests, including synthetic audio decoded by FFmpeg. These signals do not select or edit highlights automatically.
+- Applied the migration locally and analyzed the supplied gameplay recording: the default thresholds detected two quiet sections and no loud peaks. The full Django suite passed (203 tests); migration and system checks passed.
+
+---
+
+### 2026-12-11 — Local Source-Frame Extraction
+**Area:** Video Editor / Media Analysis
+
+- Added queued FFmpeg extraction of source frames at configurable whole-second intervals, defaulting to 10 seconds and limited to 200 frames per recording.
+- Added an in-app gallery with approximate source timestamps and project-scoped image access. A successful extraction replaces the prior set; failure preserves it.
+- Added migration `video_editor.0003` and focused tests, including extraction from a synthetic video using FFmpeg.
+- Applied the migration locally and extracted 14 frames from the supplied gameplay sample. The full Django suite passed (195 tests); migration and system checks passed.
+- At that point frame analysis by AI, audio cues, and model integration remained future work.
+
+---
+
+### 2026-12-11 — Local Video Transcription and SRT
+**Area:** Video Editor / Transcription
+
+- Added optional faster-whisper CPU transcription jobs, persisted source-timed transcript segments, and SRT downloads.
+- Transcription uses an explicitly downloaded local model and does not upload recordings. The default `tiny` model is for testing; output requires review.
+- Added migration `video_editor.0002` and tests for queueing, failure preservation, source validation, and SRT timing.
+- The two supplied sample recordings were copied into a separate local project. The local tiny model completed both jobs (camera: 3 segments; gameplay: 14 segments).
+- The first camera attempt failed because PyAV 19 removed a required argument; `requirements-transcription.txt` now constrains PyAV below 19 and the retry succeeded.
+- Captions remain timed to the source recording, not the edited output. At that point Whisper benchmarking on the normal PC, audio cues, frame extraction, AI drafting, and graphics integrations remained deferred.
+
+---
+
+### 2026-12-11 — Offline Video Edit-Plan Foundation
+**Area:** Video Editor / Planning
+
+**Summary:**
+Added a model-free foundation for the future gameplay draft workflow without changing the existing manual editor or FFmpeg rendering path.
+
+**Completed:**
+
+- Added the approved Video Editor design and milestone plan.
+- Added immutable transcript, edit-plan, suggestion, and preset contracts with source-range and preset-parameter validation.
+- Added deterministic synthetic transcript/planner providers and a clearly labelled demo path gated by `VIDEO_EDITOR_STUB_MODE` and Django debug mode.
+- Added the ability to review a synthetic suggestion and add its timestamp range as a regular manual clip.
+- Documented that catalog presets are not rendered yet; real Whisper/Ollama providers, persistent plans, Remotion, HyperFrames, and `yt-dlp` remain later work.
+
+**Verification:**
+
+- `manage.py test` — 184 tests passed.
+- `manage.py makemigrations --check --dry-run` — no changes detected.
+- `manage.py check` — no issues.
+- Applied existing migrations to a fresh ignored local SQLite database and smoke-tested `/` and `/video/` — both returned HTTP 200.
+
+**Limitations:**
+
+- Stub text and suggestions are synthetic and do not analyze media.
+- Edit plans and transcript segments are not persisted; accepted suggestions become ordinary `VideoClip` records.
+- No migration was needed. No model or renderer integrations were added.
+- The live server was stopped after smoke testing. No commit was created.
+
+---
+
 ### 2026-11-16 — Video Editor Milestone 1: Local Media and Basic Cutting
 **Area:** Video Editor / Media Processing
 

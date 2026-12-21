@@ -10,6 +10,14 @@
     <div class="video-stats"><span>Target duration: {{ project.target_duration_seconds }} seconds</span><span>{{ project.get_review_mode_display }}</span><span>Created {{ project.created_at|date:'j M Y, H:i' }}</span></div>
   </section>
 
+  {% if form_error_summary %}
+    <section class="video-error-summary" role="alert" aria-labelledby="video-error-heading" tabindex="-1" autofocus>
+      <h2 id="video-error-heading">Please correct these errors</h2>
+      <p>{{ form_error_summary.label }}</p>
+      <ul>{% for item in form_error_summary.entries %}<li><a href="#{{ item.target }}">{{ item.label }}: {{ item.message }}</a></li>{% endfor %}</ul>
+    </section>
+  {% endif %}
+
   <div class="video-layout">
     <section class="video-panel">
       <h2>1. Import recordings</h2>
@@ -19,9 +27,9 @@
       {% if inbox_files %}
         <form method="post" action="{% url 'video_import_asset' project.pk %}" class="video-form-row">
           {% csrf_token %}
-          <div class="video-form-field"><label for="id_inbox_filename">Recording</label>{{ import_form.inbox_filename }}</div>
-          <div class="video-form-field"><label for="id_role">Role</label>{{ import_form.role }}</div>
-          <button class="button" type="submit">Copy into project</button>
+          <fieldset class="video-form-field"><legend>Select recordings to copy</legend>{{ import_form.inbox_filenames }}</fieldset>
+          <div class="video-form-field"><label for="id_role">Role for this batch</label>{{ import_form.role }}</div>
+          <button class="button" type="submit">Copy selected recordings into project</button>
         </form>
         <div class="video-inbox-list"><strong>Files currently in inbox</strong>{% for item in inbox_files %}<div><span>{{ item.name }}</span><small>{{ item.size_label }}</small></div>{% endfor %}</div>
       {% else %}
@@ -34,53 +42,377 @@
     </section>
 
     <section class="video-panel">
-      <h2>2. Synchronise facecam</h2>
-      <p class="video-muted">Set the timing difference between the facecam and gameplay recordings. Positive means the facecam starts later; negative means it starts earlier.</p>
-      <form method="post" action="{% url 'video_update_sync' project.pk %}">
+      <h2>2. Pair gameplay and facecam</h2>
+      <p class="video-muted">Suggestions use filenames, duration and, when available, embedded recording creation times (not file/import dates). Metadata can be wrong: confidence and offset are untrusted hints, not verified sync. Check and correct before saving. Positive means facecam starts later than gameplay.</p>
+      {% for item in pairing_forms %}
+        <article class="video-analysis-asset">
+          <strong>{{ item.asset.original_filename }}</strong>
+          {% if item.saved_pair and item.saved_pair.confirmed %}
+            <p class="video-muted">Saved user-confirmed pairing. {{ item.saved_pair.rationale }}</p>
+          {% else %}
+            <p class="video-notice">Suggested match confidence: {{ item.suggestion.confidence|title }}. {{ item.suggestion.rationale }} Offset suggestion: {{ item.suggestion.sync_offset_ms }} ms; verify manually.</p>
+          {% endif %}
+          <form id="{{ item.form_id }}" method="post" action="{% url 'video_update_gameplay_pairing' project.pk item.asset.pk %}">
+            {% csrf_token %}
+            <div class="video-form-field">
+              <label for="{{ item.form.facecam_asset.id_for_label }}">Paired facecam (empty means no facecam)</label>{{ item.form.facecam_asset }}
+              {% if item.form.facecam_asset.errors %}<ul class="video-error" id="{{ item.form.facecam_asset.auto_id }}_errors">{% for error in item.form.facecam_asset.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+            </div>
+            <div class="video-form-field">
+              <label for="{{ item.form.sync_offset_ms.id_for_label }}">Facecam offset (milliseconds)</label>{{ item.form.sync_offset_ms }}
+              {% if item.form.sync_offset_ms.errors %}<ul class="video-error" id="{{ item.form.sync_offset_ms.auto_id }}_errors">{% for error in item.form.sync_offset_ms.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+            </div>
+            {% if item.form.non_field_errors %}<ul class="video-error" id="{{ item.form_id }}_errors">{% for error in item.form.non_field_errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+            <button class="button secondary" type="submit" aria-label="Save pairing for {{ item.asset.original_filename }} and verify offset">Save pairing and verify offset</button>
+          </form>
+        </article>
+      {% empty %}<p class="video-muted">Import gameplay and optional facecam recordings to configure pairs.</p>{% endfor %}
+      <h3>Legacy project-wide offset</h3>
+      <p class="video-muted">Used for older projects or gameplay clips without a saved per-gameplay pairing.</p>
+      <form id="sync-form" method="post" action="{% url 'video_update_sync' project.pk %}">
         {% csrf_token %}
-        <div class="video-form-field"><label for="id_facecam_sync_offset_ms">{{ sync_form.facecam_sync_offset_ms.label }}</label>{{ sync_form.facecam_sync_offset_ms }}<small>{{ sync_form.facecam_sync_offset_ms.help_text }}</small></div>
+        {% include 'video_editor/_field.html' with field=sync_form.facecam_sync_offset_ms %}
+        {% if sync_form.non_field_errors %}<ul class="video-error" id="sync-form_errors">{% for error in sync_form.non_field_errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
         <button class="button secondary" type="submit">Save sync offset (currently {{ project.facecam_sync_offset_ms }} ms)</button>
       </form>
     </section>
   </div>
 
   <section class="video-panel video-section-gap">
+    <h2>Transcription and captions</h2>
+    <p class="video-muted">Transcribe a recording locally with Whisper. Captions are an SRT file timed to the original recording, not the edited video. Run the video worker to process jobs.</p>
+    {% for asset in transcription_assets %}
+      <article class="video-clip-row">
+        <div class="video-clip-info">
+          <strong>{{ asset.original_filename }}</strong>
+          {% if asset.transcript %}
+            <span>Transcript available{% if asset.transcript.language %} · {{ asset.transcript.language }}{% endif %}</span>
+            <a href="{% url 'video_download_transcript_srt' project.pk asset.pk %}">Download SRT captions</a>
+            <details class="video-transcript">
+              <summary>View transcript</summary>
+              <ol>
+                {% for segment in asset.transcript.segments.all %}
+                  <li><small>{{ segment.start_seconds }}s – {{ segment.end_seconds }}s</small> {{ segment.text }}</li>
+                {% empty %}
+                  <li>No speech was detected.</li>
+                {% endfor %}
+              </ol>
+            </details>
+          {% else %}<span>No transcript yet.</span>{% endif %}
+        </div>
+        <form method="post" action="{% url 'video_transcribe_asset' project.pk asset.pk %}">
+          {% csrf_token %}
+          <button class="button secondary" type="submit" aria-label="{% if asset.transcript %}Transcribe {{ asset.original_filename }} again{% else %}Queue transcription for {{ asset.original_filename }}{% endif %}">{% if asset.transcript %}Transcribe again{% else %}Queue transcription{% endif %}</button>
+        </form>
+      </article>
+    {% empty %}<p class="video-muted">Import a recording with audio to transcribe it.</p>{% endfor %}
+  </section>
+
+  <section class="video-panel video-section-gap">
+    <h2>Audio cues</h2>
+    <p class="video-muted">Analyze the first audio stream locally in one-second windows. Loud cues use sample peaks; quiet cues use average RMS level and must last at least two seconds. Times are approximate and refer to the original recording. Cues are not automatic highlights or edits.</p>
+    {% for row in audio_form_rows %}
+      {% with asset=row.asset form=row.form %}
+      <article class="video-analysis-asset">
+        <strong>{{ asset.original_filename }}</strong>
+        <form id="{{ row.form_id }}" method="post" action="{% url 'video_analyze_audio' project.pk asset.pk %}" class="video-form-row">
+          {% csrf_token %}
+          <div class="video-form-field">
+            <label for="{{ form.loud_threshold_db.id_for_label }}">{{ form.loud_threshold_db.label }}</label>{{ form.loud_threshold_db }}
+            {% if form.loud_threshold_db.errors %}<ul class="video-error" id="{{ form.loud_threshold_db.auto_id }}_errors">{% for error in form.loud_threshold_db.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+          </div>
+          <div class="video-form-field">
+            <label for="{{ form.quiet_threshold_db.id_for_label }}">{{ form.quiet_threshold_db.label }}</label>{{ form.quiet_threshold_db }}
+            {% if form.quiet_threshold_db.errors %}<ul class="video-error" id="{{ form.quiet_threshold_db.auto_id }}_errors">{% for error in form.quiet_threshold_db.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+          </div>
+          {% if form.non_field_errors %}<ul class="video-error" id="{{ row.form_id }}_errors">{% for error in form.non_field_errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+          <button class="button secondary" type="submit" aria-label="{% if asset.audio_analysis %}Analyze audio for {{ asset.original_filename }} again{% else %}Queue audio analysis for {{ asset.original_filename }}{% endif %}">{% if asset.audio_analysis %}Analyze again{% else %}Queue audio analysis{% endif %}</button>
+        </form>
+        {% if asset.audio_analysis %}
+          <p class="video-muted">Analyzed {{ asset.audio_analysis.duration_seconds }}s · peak ≥ {{ asset.audio_analysis.loud_threshold_db }} dBFS · quiet RMS ≤ {{ asset.audio_analysis.quiet_threshold_db }} dBFS</p>
+          <details class="video-transcript">
+            <summary>View audio cues ({{ asset.audio_analysis.cues.all|length }})</summary>
+            <ol>
+              {% for cue in asset.audio_analysis.cues.all %}
+                <li><small>{{ cue.start_seconds }}s – {{ cue.end_seconds }}s</small> {{ cue.get_kind_display }}</li>
+              {% empty %}<li>No cues matched these thresholds.</li>{% endfor %}
+            </ol>
+          </details>
+        {% else %}<p class="video-muted">No audio analysis yet.</p>{% endif %}
+      </article>
+      {% endwith %}
+    {% empty %}<p class="video-muted">Import a recording with audio to analyze it.</p>{% endfor %}
+  </section>
+
+  <section class="video-panel video-section-gap">
+    <h2>Source frames</h2>
+    <p class="video-muted">Extract local snapshots at regular intervals for review or future AI analysis. Times are approximate and refer to the original recording. A new successful extraction replaces the previous set; at most 200 frames are allowed.</p>
+    {% for row in frame_form_rows %}
+      {% with asset=row.asset form=row.form %}
+      <article class="video-analysis-asset">
+        <strong>{{ asset.original_filename }}</strong>
+        <form id="{{ row.form_id }}" method="post" action="{% url 'video_extract_frames' project.pk asset.pk %}" class="video-form-row">
+          {% csrf_token %}
+          {% include 'video_editor/_field.html' with field=form.interval_seconds %}
+          {% if form.non_field_errors %}<ul class="video-error" id="{{ row.form_id }}_errors">{% for error in form.non_field_errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+          <button class="button secondary" type="submit" aria-label="Queue source-frame extraction for {{ asset.original_filename }}">Queue frame extraction</button>
+        </form>
+        {% if asset.frames.all %}
+          <details>
+            <summary>View frames ({{ asset.frames.all|length }})</summary>
+            <div class="video-frame-grid">
+              {% for frame in asset.frames.all %}
+                <figure>
+                  <a href="{% url 'video_view_frame' project.pk asset.pk frame.pk %}" target="_blank" rel="noopener">
+                    <img src="{% url 'video_view_frame' project.pk asset.pk frame.pk %}" alt="Frame at approximately {{ frame.timestamp_seconds }} seconds" loading="lazy">
+                  </a>
+                  <figcaption>{{ frame.timestamp_seconds }}s</figcaption>
+                </figure>
+              {% endfor %}
+            </div>
+          </details>
+        {% else %}<p class="video-muted">No extracted frames yet.</p>{% endif %}
+      </article>
+      {% endwith %}
+    {% empty %}<p class="video-muted">Import a recording with video to extract frames.</p>{% endfor %}
+  </section>
+
+  <section class="video-panel video-section-gap">
+    <h2>Draft with local Ollama</h2>
+    <p class="video-muted">Uses bounded chunks of source-timed transcripts and audio cues for the selected gameplay and its saved pair (legacy projects use the former project-wide pair). Vision is optional and sends only bounded, already-extracted managed JPEG frames to a model explicitly confirmed vision-capable. Clip ranges remain gameplay-source time; optional render proposals use only fixed local presets.</p>
+    {% if gameplay_assets %}
+      <form id="draft-form" method="post" action="{% url 'video_generate_ollama_draft' project.pk %}" class="video-form-row">
+        {% csrf_token %}
+        {% include 'video_editor/_field.html' with field=draft_form.gameplay_asset %}
+        {% include 'video_editor/_field.html' with field=draft_form.include_vision %}
+        {% include 'video_editor/_field.html' with field=draft_form.include_graphics %}
+        {% include 'video_editor/_field.html' with field=draft_form.auto_approve %}
+        <fieldset><legend>Render options for an auto-approved render</legend>
+          <p class="video-muted">These settings are used for this request's auto-approved render. If model graphics are requested, its validated global and targeted styles and fixed intro/outro templates take precedence; otherwise these are the render settings. In manual-review mode, inspect and approve the proposed style separately.</p>
+          {% include 'video_editor/_field.html' with field=draft_form.intro %}
+          {% include 'video_editor/_field.html' with field=draft_form.outro %}
+          {% include 'video_editor/_field.html' with field=draft_form.bumper_seconds %}
+          {% include 'video_editor/_field.html' with field=draft_form.transition %}
+          {% include 'video_editor/_field.html' with field=draft_form.effect %}
+          {% include 'video_editor/_field.html' with field=draft_form.intro_graphic %}
+          {% include 'video_editor/_field.html' with field=draft_form.intro_graphic_seconds %}
+          {% include 'video_editor/_field.html' with field=draft_form.outro_graphic %}
+          {% include 'video_editor/_field.html' with field=draft_form.outro_graphic_seconds %}
+        </fieldset>
+        {% if draft_form.non_field_errors %}<ul class="video-error" id="draft-form_errors">{% for error in draft_form.non_field_errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+        <button class="button secondary" type="submit">Queue Ollama draft</button>
+      </form>
+    {% else %}<p class="video-muted">Import a gameplay recording before requesting a draft.</p>{% endif %}
+    {% if latest_draft %}
+      <h3>Latest draft for {{ latest_draft.job.asset.original_filename }}</h3>
+      <p class="video-muted">Model: {{ latest_draft.model_name }} · Target: {{ latest_draft.target_duration_seconds }}s · Suggested: {{ latest_draft.suggested_duration_seconds|floatformat:2 }}s · Pair: {{ latest_draft.facecam_asset.original_filename|default:'no facecam' }} · Facecam offset used: {{ latest_draft.facecam_sync_offset_ms }}ms. Clip timestamps are gameplay-source time.</p>
+      {% if latest_draft.job.auto_approve %}
+        {% if latest_draft.render_proposal_blocked_reason %}
+          <p class="video-notice">Auto-approval was deferred. No suggested clips were applied and no render was queued. {{ latest_draft.render_proposal_blocked_reason }}</p>
+        {% elif latest_draft_applied_count %}
+          <p class="video-notice">This request explicitly auto-approved {{ latest_draft_applied_count }} clips and queued a render. {{ latest_draft.job.message }}</p>
+        {% else %}
+          <p class="video-muted">Auto-approval found no clips to apply; no render was queued.</p>
+        {% endif %}
+      {% endif %}
+      {% if latest_draft.render_proposal %}
+        <article class="video-analysis-asset">
+          <h4>Proposed render style</h4>
+          <p>Global effect: {{ latest_draft.render_proposal.effect }} · Global transition: {{ latest_draft.render_proposal.transition }}. Global settings apply across the edit; targeted settings below apply only at their named clip or adjacent boundary. Transitions use edited-output order; clip timestamps remain gameplay-source time. Graphics occupy the output intro/outro.</p>
+          <p>Intro: {{ latest_draft.render_proposal.graphics.intro.preset_id|default:'none' }}{% if latest_draft.render_proposal.graphics.intro %} ({{ latest_draft.render_proposal.graphics.intro.duration_seconds }}s){% endif %} · Outro: {{ latest_draft.render_proposal.graphics.outro.preset_id|default:'none' }}{% if latest_draft.render_proposal.graphics.outro %} ({{ latest_draft.render_proposal.graphics.outro.duration_seconds }}s){% endif %}</p>
+          {% for target in targeted_effect_rows %}
+            <p>Targeted effect: {{ target.effect }} on “{{ target.suggestion.title }}” (source {{ target.suggestion.start_seconds }}s–{{ target.suggestion.end_seconds }}s). It applies only when this suggestion is added and included in the edit.</p>
+          {% empty %}
+            <p class="video-muted">No targeted clip effects proposed.</p>
+          {% endfor %}
+          {% for target in targeted_transition_rows %}
+            <p>Targeted transition: {{ target.transition }} from “{{ target.left.title }}” to “{{ target.right.title }}”. It activates only if both suggestions are added, included, and adjacent in the edit. If both are included but reordered apart, export is blocked: restore adjacency or revoke this proposal’s approval. Revocation affects future exports only; queued snapshots stay unchanged.</p>
+          {% empty %}
+            <p class="video-muted">No targeted clip-boundary transitions proposed.</p>
+          {% endfor %}
+          {% if latest_draft.render_proposal_blocked_reason %}
+            <p class="video-notice">This proposal needs intervention and cannot be approved: {{ latest_draft.render_proposal_blocked_reason }}</p>
+          {% endif %}
+          {% if latest_draft.render_proposal_approved %}
+            <p class="video-status">Render-style proposal approved. Queue an export below to use it. Manual render-form choices remain separate.</p>
+            <form method="post" action="{% url 'video_revoke_draft_render_proposal' project.pk latest_draft.pk %}">
+              {% csrf_token %}
+              <button class="button secondary" type="submit">Revoke render-style approval</button>
+            </form>
+          {% elif not latest_draft.render_proposal_blocked_reason %}
+            <p class="video-muted">This proposal is not approved (or its approval was revoked); its model-proposed styles will not affect future exports. Manual render-form choices remain available.</p>
+            <form method="post" action="{% url 'video_approve_draft_render_proposal' project.pk latest_draft.pk %}">
+              {% csrf_token %}
+              <button class="button secondary" type="submit">Approve render style for later export</button>
+            </form>
+          {% endif %}
+        </article>
+      {% endif %}
+      {% for warning in latest_draft.warnings %}<p class="video-notice">{{ warning }}</p>{% endfor %}
+      {% for suggestion in latest_draft.suggestions.all %}
+        <article class="video-clip-row">
+          <div class="video-clip-info">
+            <strong>{{ suggestion.title }}</strong>
+            <small>{{ suggestion.start_seconds }}s → {{ suggestion.end_seconds }}s</small>
+            <span>{{ suggestion.rationale }}</span>
+          </div>
+          {% if suggestion.applied_clip_id %}
+            <span class="video-muted">Added to edit</span>
+          {% else %}
+            <form method="post" action="{% url 'video_add_draft_suggestion' project.pk suggestion.pk %}">
+              {% csrf_token %}<button class="button secondary" type="submit" aria-label="Add suggestion {{ suggestion.title }} to the edit">Add to edit</button>
+            </form>
+          {% endif %}
+        </article>
+      {% empty %}<p class="video-muted">Ollama returned no suggestions for this evidence.</p>{% endfor %}
+    {% endif %}
+    {% if approved_render_proposals %}
+      <article class="video-analysis-asset">
+        <h3>Other approved render-style proposals</h3>
+        <p class="video-muted">These proposals can still contribute targeted styles to future exports. Revoke a proposal if its target clips are no longer adjacent. Revocation keeps the draft and clips and does not change already queued snapshots.</p>
+        {% for approved_draft in approved_render_proposals %}
+          <div class="video-clip-row">
+            <div class="video-clip-info">
+              <strong>Draft #{{ approved_draft.pk }} · {{ approved_draft.job.asset.original_filename|default:'gameplay recording' }}</strong>
+              <span>Approved render styles remain active for this project.</span>
+            </div>
+            <form method="post" action="{% url 'video_revoke_draft_render_proposal' project.pk approved_draft.pk %}">
+              {% csrf_token %}
+              <button class="button secondary" type="submit">Revoke render style for draft #{{ approved_draft.pk }}</button>
+            </form>
+          </div>
+        {% endfor %}
+      </article>
+    {% endif %}
+  </section>
+
+  {% if stub_mode %}
+    <section class="video-panel video-section-gap">
+      <h2>Offline draft demo (stub mode)</h2>
+      <p class="video-notice">This demo uses synthetic transcript text and timestamps. It does not inspect your recording, run Whisper, or call Ollama. Suggested presets are catalog examples and are not rendered yet.</p>
+      <form method="post" action="{% url 'video_generate_stub_draft' project.pk %}">
+        {% csrf_token %}
+        <button class="button secondary" type="submit">Generate synthetic draft</button>
+      </form>
+      {% if stub_draft_error %}<p class="video-error">{{ stub_draft_error }}</p>{% endif %}
+      {% if stub_draft %}
+        <p class="video-muted">Source: {{ stub_draft.source_name }} · Provider: {{ stub_draft.provider_name }} · Target: {{ stub_draft.target_duration_seconds }} seconds</p>
+        <h3>Synthetic transcript segments</h3>
+        <ul>{% for segment in stub_draft.transcript_segments %}<li>{{ segment.start_seconds }}s–{{ segment.end_seconds }}s: {{ segment.text }}</li>{% endfor %}</ul>
+        <h3>Suggested clips</h3>
+        {% for suggestion in stub_draft.suggestions %}
+          <article class="video-clip-row">
+            <div class="video-clip-info">
+              <strong>{{ suggestion.title }}</strong>
+              <small>{{ suggestion.start_seconds }}s → {{ suggestion.end_seconds }}s</small>
+              <span>{{ suggestion.rationale }}</span>
+              <small>Preset suggestion: {{ suggestion.preset.label }} (catalog only; not rendered)</small>
+            </div>
+            <form method="post" action="{% url 'video_add_stub_suggestion' project.pk forloop.counter0 %}">
+              {% csrf_token %}
+              <button class="button secondary" type="submit" aria-label="Add synthetic suggestion {{ suggestion.title }} to the edit">Add synthetic clip to edit</button>
+            </form>
+          </article>
+        {% empty %}
+          <p class="video-muted">The stub produced no suggestions for this recording.</p>
+        {% endfor %}
+      {% endif %}
+    </section>
+  {% endif %}
+
+  <section class="video-panel video-section-gap">
     <h2>3. Build your highlight reel</h2>
     <p class="video-muted">Enter timestamps in seconds from the gameplay recording. For example, start 125.5 and end 148 creates a 22.5-second clip. Clips export in the order shown below.</p>
     {% if gameplay_assets %}
-      <form method="post" action="{% url 'video_add_clip' project.pk %}" class="video-clip-form">
+      <form id="clip-add-form" method="post" action="{% url 'video_add_clip' project.pk %}" class="video-clip-form">
         {% csrf_token %}
-        {% for field in clip_form %}<div class="video-form-field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% for error in field.errors %}<small class="video-error">{{ error }}</small>{% endfor %}</div>{% endfor %}
+        {% for field in clip_form %}
+          <div class="video-form-field">
+            <label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}
+            {% if field.help_text %}<small id="{{ field.auto_id }}_help">{{ field.help_text }}</small>{% endif %}
+            {% if field.errors %}<ul class="video-error" id="{{ field.auto_id }}_errors">{% for error in field.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+          </div>
+        {% endfor %}
+        {% if clip_form.non_field_errors %}<ul class="video-error" id="clip-add-form_errors">{% for error in clip_form.non_field_errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
         <button class="button" type="submit">Add clip</button>
       </form>
     {% else %}<div class="video-notice">Import a gameplay recording before adding clips.</div>{% endif %}
 
-    {% if project.clips.all %}
-      <div class="video-clip-list">
-        {% for clip in project.clips.all %}
-          <article class="video-clip-row {% if not clip.included %}is-excluded{% endif %}">
+    {% if clip_rows %}
+      <ol class="video-clip-list" aria-label="Clips in export order">
+        {% for row in clip_rows %}
+          {% with clip=row.clip edit_form=row.form %}
+          <li>
+          <article class="video-clip-row {% if not clip.included %}is-excluded{% endif %}" aria-label="Clip {{ forloop.counter }}: {{ clip.title|default:'Untitled clip' }}">
             <div class="video-clip-number">{{ forloop.counter }}</div>
-            <div class="video-clip-info"><strong>{{ clip.title|default:'Untitled clip' }}</strong><span>{{ clip.gameplay_asset.original_filename }}</span><small>{{ clip.start_seconds }}s → {{ clip.end_seconds }}s · {{ clip.duration_seconds|floatformat:2 }} sec</small></div>
+            <div class="video-clip-info">
+              <strong>{{ clip.title|default:'Untitled clip' }}</strong>
+              <span>{{ clip.gameplay_asset.original_filename }}</span>
+              <small>Source time: {{ clip.start_seconds }}s → {{ clip.end_seconds }}s · {{ clip.duration_seconds|floatformat:2 }} sec</small>
+              <span class="video-status">{% if clip.included %}Included in export{% else %}Excluded from export{% endif %}</span>
+            </div>
             <div class="video-clip-actions">
-              <form method="post" action="{% url 'video_toggle_clip' project.pk clip.pk %}">{% csrf_token %}<button class="button secondary" type="submit">{% if clip.included %}Exclude{% else %}Include{% endif %}</button></form>
-              <form method="post" action="{% url 'video_delete_clip' project.pk clip.pk %}" onsubmit="return confirm('Remove this clip from the edit? The source video will not be deleted.');">{% csrf_token %}<button class="button danger" type="submit">Remove</button></form>
+              <details {% if row.has_errors %}open{% endif %}><summary>Edit clip {{ forloop.counter }}: {{ clip.title|default:'Untitled clip' }}</summary>
+                <form id="{{ row.form_id }}" method="post" action="{% url 'video_edit_clip' project.pk clip.pk %}" class="video-clip-form"{% if edit_form.gameplay_asset.errors %} tabindex="-1" aria-describedby="{{ edit_form.gameplay_asset.auto_id }}_errors"{% endif %}>
+                  {% csrf_token %}
+                  {{ edit_form.gameplay_asset }}
+                  {% if edit_form.gameplay_asset.errors %}<ul class="video-error" id="{{ edit_form.gameplay_asset.auto_id }}_errors" tabindex="-1">{% for error in edit_form.gameplay_asset.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+                  {% for field in edit_form %}
+                    {% if field.name != 'gameplay_asset' %}
+                      <div class="video-form-field">
+                        <label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}
+                        {% if field.help_text %}<small id="{{ field.auto_id }}_help">{{ field.help_text }}</small>{% endif %}
+                        {% if field.errors %}<ul class="video-error" id="{{ field.auto_id }}_errors">{% for error in field.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+                      </div>
+                    {% endif %}
+                  {% endfor %}
+                  {% if edit_form.non_field_errors %}<ul class="video-error" id="{{ row.form_id }}_errors">{% for error in edit_form.non_field_errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+                  <button class="button secondary" type="submit" aria-label="Save changes to clip {{ forloop.counter }}: {{ clip.title|default:'Untitled clip' }}">Save clip</button>
+                </form>
+              </details>
+              <form method="post" action="{% url 'video_move_clip' project.pk clip.pk 'up' %}">{% csrf_token %}<button class="button secondary" type="submit" {% if forloop.first %}disabled{% endif %} aria-label="Move clip {{ forloop.counter }}: {{ clip.title|default:'Untitled clip' }} earlier">Move earlier</button></form>
+              <form method="post" action="{% url 'video_move_clip' project.pk clip.pk 'down' %}">{% csrf_token %}<button class="button secondary" type="submit" {% if forloop.last %}disabled{% endif %} aria-label="Move clip {{ forloop.counter }}: {{ clip.title|default:'Untitled clip' }} later">Move later</button></form>
+              <form method="post" action="{% url 'video_toggle_clip' project.pk clip.pk %}">{% csrf_token %}<button class="button secondary" type="submit" aria-label="{% if clip.included %}Exclude{% else %}Include{% endif %} clip {{ forloop.counter }}: {{ clip.title|default:'Untitled clip' }}">{% if clip.included %}Exclude{% else %}Include{% endif %}</button></form>
+              <form method="post" action="{% url 'video_delete_clip' project.pk clip.pk %}" onsubmit="return confirm('Remove this clip from the edit? The source video will not be deleted.');">{% csrf_token %}<button class="button danger" type="submit" aria-label="Remove clip {{ forloop.counter }}: {{ clip.title|default:'Untitled clip' }}">Remove</button></form>
             </div>
           </article>
+          </li>
+          {% endwith %}
         {% endfor %}
-      </div>
+      </ol>
       <div class="video-total"><strong>Included duration</strong><span>{{ included_duration|default_if_none:0|floatformat:2 }} seconds</span></div>
     {% else %}<p class="video-muted">No clips added yet.</p>{% endif %}
   </section>
 
   <section class="video-panel video-section-gap">
-    <div class="video-panel-heading"><div><h2>4. Export</h2><p class="video-muted">Rendering runs in a separate worker so the website remains responsive.</p></div>
-      <form method="post" action="{% url 'video_render_project' project.pk %}">{% csrf_token %}<button class="button" type="submit" {% if not project.clips.all %}disabled{% endif %}>Queue highlight render</button></form>
-    </div>
-    <div class="video-job-list">
+    <div class="video-panel-heading"><div><h2>4. Export</h2><p class="video-muted">Rendering runs in a separate worker so the website remains responsive.</p></div></div>
+    <form id="render-form" method="post" action="{% url 'video_render_project' project.pk %}">
+      {% csrf_token %}
+      <fieldset><legend>Optional FFmpeg presets and renderer graphics</legend>
+        <p class="video-muted">Arcade cards and renderer graphics are silent, fixed-template output-time segments. Dip-to-black is video-only; crossfade blends video and audio over 0.5 seconds and requires at least two clips of 0.5 seconds or longer. Graphics and transitions do not change clip source timestamps.</p>
+        {% for field in render_form %}{% include 'video_editor/_field.html' with field=field %}{% endfor %}
+        {% if render_form.non_field_errors %}<ul class="video-error" id="render-form_errors">{% for error in render_form.non_field_errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+      </fieldset>
+      <button class="button" type="submit" {% if not project.clips.all %}disabled{% endif %}>Queue highlight render</button>
+    </form>
+    <p class="video-muted">Job status is recorded by the separate video worker and is not live-updated; refresh this page to see the latest status.</p>
+    <ul class="video-job-list" aria-label="Recent video job statuses">
       {% for job in jobs %}
-        <article class="video-job-row"><div><strong>Render #{{ job.pk }}</strong><span>{{ job.get_status_display }} · {{ job.message }}</span>{% if job.status == 'failed' %}<small class="video-error">{{ job.error_message|truncatechars:300 }}</small>{% endif %}{% if job.status == 'completed' %}<small><a href="{% url 'video_download_render' job.pk %}">Download {{ job.output_relative_path|cut:'projects/' }}</a></small>{% endif %}</div><div class="video-progress"><span style="width: {{ job.progress }}%"></span></div><strong>{{ job.progress }}%</strong></article>
-      {% empty %}<p class="video-muted">No render jobs yet.</p>{% endfor %}
-    </div>
-    <p class="video-muted">To process queued renders, open a second PowerShell terminal in <code>backend</code> and run <code>python manage.py run_video_worker</code>.</p>
+        <li>
+          <article class="video-job-row" aria-labelledby="job-title-{{ job.pk }}">
+            <div>
+              <strong id="job-title-{{ job.pk }}">{{ job.get_job_type_display }} #{{ job.pk }}</strong>
+              {% if job.asset %}<span>{{ job.asset.original_filename }}</span>{% endif %}
+              <span>Status: {{ job.get_status_display }}. {{ job.message }}</span>
+              {% if job.status == 'failed' %}<small class="video-error" role="alert">Failure: {{ job.error_message|truncatechars:300 }}</small>{% endif %}
+              {% if job.status == 'completed' and job.job_type == 'render' %}<small><a href="{% url 'video_download_render' project.pk job.pk %}">Download {{ job.output_relative_path|cut:'projects/' }}</a></small>{% endif %}
+            </div>
+            <div class="video-progress" role="progressbar" aria-label="{{ job.get_job_type_display }} job {{ job.pk }} progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ job.progress }}"><span style="width: {{ job.progress }}%"></span></div>
+            <strong>{{ job.progress }}%</strong>
+          </article>
+        </li>
+      {% empty %}<li class="video-muted">No video jobs yet.</li>{% endfor %}
+    </ul>
+    <p class="video-muted">To process queued jobs, open a second terminal in <code>backend</code> and run <code>python manage.py run_video_worker</code>.</p>
   </section>
 {% endblock %}

@@ -197,19 +197,37 @@
       .video-inbox-list > div { display: flex; justify-content: space-between; gap: 1rem; padding: .45rem 0; color: var(--text); font-size: .85rem; }
       .video-asset-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1rem; }
       .video-section-gap { margin-top: 1rem; }
-      .video-clip-list, .video-job-list { display: flex; flex-direction: column; gap: .6rem; margin-top: 1rem; }
+      .video-clip-list, .video-job-list { display: flex; flex-direction: column; gap: .6rem; margin: 1rem 0 0; padding: 0; list-style: none; }
       .video-clip-row, .video-job-row { display: flex; align-items: center; gap: .8rem; padding: .8rem; border: 1px solid var(--border); border-radius: 10px; background: rgba(2,8,23,.45); }
-      .video-clip-row.is-excluded { opacity: .5; }
+      .video-clip-row.is-excluded { border-style: dashed; }
       .video-clip-number { display: grid; place-items: center; flex: 0 0 30px; height: 30px; border-radius: 8px; background: rgba(56,189,248,.14); color: #bae6fd; font-weight: 700; }
       .video-clip-info, .video-job-row > div:first-child { display: flex; flex-direction: column; gap: .2rem; min-width: 0; flex: 1; }
       .video-clip-info span, .video-job-row span { color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
       .video-clip-info small { color: var(--muted); }
+      .video-transcript summary { color: var(--accent); cursor: pointer; margin-top: .5rem; }
+      .video-transcript ol { max-height: 20rem; overflow-y: auto; margin: .5rem 0 0; padding-left: 1.5rem; }
+      .video-transcript li { margin: .4rem 0; overflow-wrap: anywhere; }
+      .video-analysis-asset { padding: .8rem 0; border-top: 1px solid var(--border); }
+      .video-analysis-asset .video-form-field { flex: 0 1 200px; margin-top: .75rem; }
+      .video-analysis-asset summary { color: var(--accent); cursor: pointer; }
+      .video-frame-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: .75rem; margin-top: .75rem; }
+      .video-frame-grid figure { margin: 0; min-width: 0; }
+      .video-frame-grid img { display: block; width: 100%; height: auto; border-radius: 8px; }
+      .video-frame-grid figcaption { color: var(--muted); font-size: .8rem; }
       .video-clip-actions { display: flex; gap: .4rem; flex-wrap: wrap; }
       .button.danger { background: rgba(248,113,113,.15); color: #fecaca; border: 1px solid rgba(248,113,113,.35); }
       .video-total { display: flex; justify-content: space-between; padding-top: 1rem; margin-top: .8rem; border-top: 1px solid var(--border); }
       .video-progress { width: 100px; height: 7px; border-radius: 99px; overflow: hidden; background: rgba(148,163,184,.2); }
       .video-progress span { display: block; height: 100%; background: var(--accent-2); }
       .video-error { color: #fca5a5 !important; }
+      .video-error-summary { margin: 0 0 1rem; padding: 1rem; border: 2px solid #fca5a5; border-radius: 10px; background: rgba(127,29,29,.28); }
+      .video-error-summary h2 { margin-top: 0; }
+      .video-error-summary a { color: #fecaca; text-decoration: underline; }
+      .video-form-field [aria-invalid="true"] { border-color: #fca5a5; }
+      .video-panel :focus-visible, .video-form-panel :focus-visible { outline: 3px solid #facc15; outline-offset: 3px; }
+      .video-error-summary:focus-visible, .video-error-summary :focus-visible { outline: 3px solid #facc15; outline-offset: 3px; }
+      .video-messages .message.error { border-color: rgba(248,113,113,.65); background: rgba(127,29,29,.35); color: #fecaca; }
+      .video-messages .message.warning { border-color: rgba(251,191,36,.55); background: rgba(120,53,15,.3); color: #fde68a; }
       @media (max-width: 760px) { .video-layout, .video-asset-groups { grid-template-columns: 1fr; } .video-clip-row { align-items: flex-start; flex-wrap: wrap; } .video-clip-actions { width: 100%; padding-left: 38px; } .video-panel-heading { flex-direction: column; } }
       .page-shell {
         background: rgba(15, 23, 42, 0.4);
@@ -402,9 +420,9 @@
 
     <main class="container content">
       {% if messages %}
-        <div class="messages" aria-live="polite">
+        <div class="messages{% if video_editor_ui %} video-messages{% endif %}"{% if not video_editor_ui %} aria-live="polite"{% endif %}>
           {% for message in messages %}
-            <div class="message">{{ message }}</div>
+            <div class="message{% if video_editor_ui %} {{ message.tags }}{% endif %}"{% if video_editor_ui %} role="{% if 'error' in message.tags %}alert{% else %}status{% endif %}" aria-live="{% if 'error' in message.tags %}assertive{% else %}polite{% endif %}"{% endif %}>{{ message }}</div>
           {% endfor %}
         </div>
       {% endif %}

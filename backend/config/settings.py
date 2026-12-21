@@ -138,6 +138,11 @@ VIDEO_EDITOR_INBOX = Path(os.environ.get(
 )).resolve()
 FFMPEG_PATH = os.environ.get('FFMPEG_PATH', 'ffmpeg')
 FFPROBE_PATH = os.environ.get('FFPROBE_PATH', 'ffprobe')
+VIDEO_EDITOR_STUB_MODE = os.environ.get(
+    'VIDEO_EDITOR_STUB_MODE',
+    'false',
+).lower() in ('1', 'true', 'yes', 'on')
+VIDEO_EDITOR_WHISPER_MODEL = os.environ.get('VIDEO_EDITOR_WHISPER_MODEL', 'tiny')
 
 # Local Ollama configuration
 

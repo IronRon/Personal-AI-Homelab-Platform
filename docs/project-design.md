@@ -350,10 +350,10 @@ The system should represent an edit as structured data rather than asking an LLM
 
 | Technology | Potential role | Current view |
 |---|---|---|
-| **FFmpeg / FFprobe** | Media inspection, concat, trim, transcode, crop, scale, overlay, audio filters, final encoding | **Proposed core** — deterministic and editor-independent. |
-| **faster-whisper / Whisper** | Local speech transcription and timestamps | **Proposed experiment** — suitable for an 8 GB-class GPU with model/precision choices tested locally. |
-| **Remotion** | Programmatic React-based compositions, captions, intros, animated graphics, overlays | **Under Consideration** — useful as a graphics/composition layer, not necessarily the primary long-form cutter. |
-| **HyperFrames** | Deterministic HTML-to-video rendering designed with agent workflows in mind | **Under Consideration** — promising for generated motion graphics; ecosystem/maturity should be tested before becoming a dependency. |
+| **FFmpeg / FFprobe** | Media inspection, concat, trim, transcode, crop, scale, overlay, audio filters, final encoding | **Implemented core for the current Video workflow** — deterministic and editor-independent; broader capabilities remain future work. |
+| **faster-whisper / Whisper** | Local speech transcription and timestamps | **Implemented optional local transcription** — target-PC model/precision benchmarking remains pending. |
+| **Remotion** | Programmatic React-based compositions, captions, intros, animated graphics, overlays | **Narrow optional adapter implemented:** fixed `remotion.pulse` intro. General overlays/captions remain proposed; not the primary long-form cutter. |
+| **HyperFrames** | Deterministic HTML-to-video rendering designed with agent workflows in mind | **Narrow optional adapter implemented:** fixed `hyperframes.arcade` outro. Separate video-essay scenes remain proposed; actual target-PC rendering remains unverified. |
 | **DaVinci Resolve Free** | Manual review/final finishing; possible timeline interchange or automation experiment | **Under Consideration** — do not make MVP depend on external scripting until the installed free edition is verified experimentally. |
 | **OpenCV / scene tools** | Frame analysis, tracking, computer-vision utilities | **Later** — introduce only for concrete detection/reframing needs. |
 
@@ -365,9 +365,9 @@ The project should not assume Studio-only features or undocumented automation be
 - use Resolve Free manually for final corrections;
 - run a dedicated proof-of-concept against the installed Resolve version before creating any hard dependency on its scripting APIs.
 
-**Implementation status (2026-11-16):** The first local deterministic workflow now exists in `backend/apps/video_editor/`. It supports project creation, local inbox imports with copy/hash verification, FFprobe metadata, manual facecam offset, timestamp-based gameplay clip selection, a database-backed render queue, and FFmpeg export. The initial output is 1920×1080 at 30 FPS with H.264/AAC; an imported facecam is overlaid in the lower-right corner. It intentionally does not invoke an LLM.
+**Implementation status (2026-11-16; graphics update 2026-12-16):** The first local deterministic workflow now exists in `backend/apps/video_editor/`. It supports project creation, local inbox imports with copy/hash verification, FFprobe metadata, manual facecam offset, timestamp-based gameplay clip selection, a database-backed render queue, and FFmpeg export. The initial output is 1920×1080 at 30 FPS with H.264/AAC; an imported facecam is overlaid in the lower-right corner. It intentionally does not require an LLM.
 
-The worker is started manually with `python manage.py run_video_worker`. The current implementation uses one worker process and does not yet recover jobs left running after a forced shutdown. Preview/timeline editing, clip drag ordering, transcription, automatic highlight selection, transitions, effects, and subtitles remain deferred.
+The worker is started manually with `python manage.py run_video_worker`. It also supports local transcription, interval-based source-frame extraction, deterministic audio cues, and bounded Ollama drafting; see the [Video Editor design](modules/video-editor-design.md). The current implementation uses one worker process and does not yet recover jobs left running after a forced shutdown. Preview/timeline editing and edited-output subtitles remain deferred. Manual clip reordering, code-owned FFmpeg cards/color/dips, and video-and-audio crossfades are implemented. Optional separate Node adapters add the fixed Remotion pulse intro and HyperFrames arcade outro; FFmpeg normalizes these graphics and assembles the final video. The project page exposes a CSRF-protected, project-scoped POST control to revoke an approved render-style proposal; revocation preserves clips/draft and affects future exports only, leaving queued snapshots unchanged. An approved targeted transition requires adjacent included clips; if reordered apart, restore adjacency or revoke approval before a future export. The adapters are not required for normal FFmpeg renders and their actual output/Windows behavior remains unverified. Broader Remotion overlays and HyperFrames essay scenes remain proposed. See [optional graphics setup](../graphics/README.md).
 
 **Acceptance target:** Given 2–5 local gaming clips and an explicit order, the platform creates a job, verifies input files, concatenates or safely transcodes them, reports progress in the dashboard, and records the final output path and result.
 
@@ -1230,7 +1230,7 @@ A future Linux control-plane host should therefore require deployment changes ra
 - SQLite initially;
 - Ollama natively for first AI experiments;
 - FFmpeg/FFprobe available as controlled external executables;
-- Node.js introduced only when Remotion/HyperFrames is actually prototyped;
+- Node.js is optional for the separate fixed Remotion/HyperFrames graphics adapters; the ordinary FFmpeg workflow remains independent of Node and npm;
 - automated tests and formatting from the start;
 - `.env`/local secret configuration excluded from source control.
 
@@ -1437,8 +1437,9 @@ Do not test destructive migrations or AI write tools against the only copy of re
 
 ### 5D — Graphics and optional NLE integration
 
-- evaluate Remotion versus HyperFrames for reusable graphics;
-- add one reusable effect/title template;
+- **Implemented, optional:** fixed `remotion.pulse` intro and `hyperframes.arcade` outro adapters, with FFmpeg normalization/final assembly; see [graphics setup](../graphics/README.md).
+- Keep broader Remotion overlays and HyperFrames scene-based essay compositions separate; validate their distinct roles and interoperability with FFmpeg before extending the integration or making any dependency required.
+- add reusable effect/title templates beyond the fixed optional graphics already implemented;
 - experiment with Resolve Free integration or timeline interchange, without making it mandatory.
 
 **Technical challenges:** incompatible codecs, time bases, A/V sync, GPU contention, huge temporary files, subjective highlight quality.
@@ -1573,8 +1574,9 @@ These are intentionally not commitments.
 
 - Verify Resolve Free automation/scripting capabilities in the exact installed version.
 - Test whether generating interchange/timeline data is more stable than direct NLE automation.
-- Compare Remotion and HyperFrames on one identical 5–10 second animated overlay.
-- Measure rendering cost and dependency complexity.
+- Complete the target-PC synthetic output check for the implemented Remotion intro and HyperFrames outro; actual adapter output is not yet verified.
+- Compare broader Remotion overlay and HyperFrames essay-scene work separately; the existing fixed adapters do not establish interoperability or justify making either dependency required.
+- Measure rendering cost, interoperability, telemetry behavior, licensing constraints, and dependency complexity before expanding use.
 - Evaluate scene/silence/highlight signals before introducing a computer-vision stack.
 
 ---
@@ -1627,6 +1629,8 @@ This table is a summary. Important decisions should later receive individual fil
 | 0.4.0 | 2026-10-25 | Recorded Meal Prep Batch list, direct/Recipe-prefilled creation, and snapshot-based read-only detail; batch-backed consumption remains deferred. |
 | 0.5.0 | 2026-10-25 | Recorded batch-backed consumption and simple Food Purchase/Cost History with separate purchase and consumption totals. |
 | 0.6.0 | 2026-10-26 | Recorded one-off Quick Add consumption with optional measurements and user-entered snapshots. |
+| 0.7.0 | 2026-12-16 | Recorded the narrow optional Remotion/HyperFrames adapters, proposal revocation and adjacency recovery, restricted subprocess environment, and pending final test/target-PC validation. |
+| 0.8.0 | 2026-12-16 | Recorded the final supplied 182-pass/zero-skip Video/Assistant test run and successful Django/in-memory migration-drift checks; actual graphics, target-PC, and real-model checks remain pending. |
 
 ## 23.2 Experiments and findings
 
@@ -1639,7 +1643,8 @@ Keep experiment results concise and link to larger notes if needed.
 | FFmpeg ordered concat | Not run | Pending | Validates first Media milestone. |
 | faster-whisper RTX 4060 test | Not run | Pending | Determines transcription model/precision. |
 | Resolve Free scripting/interchange spike | Not run | Pending | Determines whether Resolve becomes an integration target. |
-| Remotion vs HyperFrames overlay spike | Not run | Pending | Determines graphics subsystem direction. |
+| Fixed Remotion/HyperFrames graphics output on target PC | Not run | Pending | Verify the implemented optional intro/outro and output profile. |
+| Comparative Remotion vs HyperFrames overlay spike | Not run | Pending | Determines whether to expand beyond the implemented fixed graphics. |
 
 ## 23.3 How to update this document
 

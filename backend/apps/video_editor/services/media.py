@@ -1,12 +1,16 @@
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import tempfile
+from datetime import timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.utils.dateparse import parse_datetime
 
 from apps.video_editor.models import MediaAsset
 
@@ -56,7 +60,7 @@ def probe_media(path):
     executable = _executable('FFPROBE_PATH', 'ffprobe')
     command = [
         executable, '-v', 'error', '-show_entries',
-        'format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate',
+        'format=duration:format_tags=creation_time:stream=codec_type,codec_name,width,height,avg_frame_rate:stream_tags=creation_time',
         '-of', 'json', str(path),
     ]
     try:
@@ -74,6 +78,18 @@ def probe_media(path):
         raise RuntimeError('The selected file does not contain a valid video duration.')
     video = next((s for s in data.get('streams', []) if s.get('codec_type') == 'video'), {})
     audio = next((s for s in data.get('streams', []) if s.get('codec_type') == 'audio'), {})
+    raw_created = (data.get('format', {}).get('tags', {}).get('creation_time')
+                   or video.get('tags', {}).get('creation_time'))
+    created = None
+    if isinstance(raw_created, str) and len(raw_created) <= 64:
+        try:
+            created = parse_datetime(raw_created)
+            if created is None or created.utcoffset() is None or not 1970 <= created.year <= 2100:
+                created = None
+            else:
+                created = created.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            created = None
     return {
         'duration_seconds': duration.quantize(Decimal('0.001')),
         'width': video.get('width'),
@@ -81,6 +97,7 @@ def probe_media(path):
         'frame_rate': str(video.get('avg_frame_rate') or ''),
         'video_codec': str(video.get('codec_name') or ''),
         'audio_codec': str(audio.get('codec_name') or ''),
+        'recording_created_at': created,
     }
 
 
@@ -102,6 +119,8 @@ def import_from_inbox(project, filename, role):
 
     project_root = storage_root() / 'projects' / str(project.pk)
     source_dir = project_root / 'source'
+    if storage_root() not in source_dir.resolve().parents:
+        raise ValidationError('The project source directory is outside managed storage.')
     source_dir.mkdir(parents=True, exist_ok=True)
     destination = source_dir / candidate.name
     if destination.exists():
@@ -111,29 +130,42 @@ def import_from_inbox(project, filename, role):
     if free_bytes < candidate.stat().st_size * 1.05:
         raise ValidationError('There is not enough free disk space to copy this recording.')
 
-    staging = destination.with_name(destination.name + '.importing')
+    fd, staging_name = tempfile.mkstemp(prefix='.video-import-', dir=source_dir)
+    staging = Path(staging_name)
+    published = False
     try:
-        shutil.copy2(candidate, staging)
+        with os.fdopen(fd, 'wb') as copied, candidate.open('rb') as source:
+            shutil.copyfileobj(source, copied)
         source_hash = _sha256(candidate)
         copied_hash = _sha256(staging)
         if source_hash != copied_hash:
             raise RuntimeError('The copied recording failed its SHA-256 verification.')
         metadata = probe_media(staging)
-        staging.replace(destination)
+        try:
+            os.link(staging, destination)
+        except FileExistsError as exc:
+            raise ValidationError('A file with this name has already been imported into this project.') from exc
+        published = True
+        relative_path = destination.relative_to(storage_root()).as_posix()
+        return MediaAsset.objects.create(
+            project=project,
+            role=role,
+            original_filename=candidate.name,
+            relative_path=relative_path,
+            file_size_bytes=destination.stat().st_size,
+            sha256=source_hash,
+            **metadata,
+        )
     except Exception:
-        staging.unlink(missing_ok=True)
+        if published:
+            try:
+                if os.path.samestat(staging.stat(), destination.stat()):
+                    destination.unlink()
+            except FileNotFoundError:
+                pass
         raise
-
-    relative_path = destination.relative_to(storage_root()).as_posix()
-    return MediaAsset.objects.create(
-        project=project,
-        role=role,
-        original_filename=candidate.name,
-        relative_path=relative_path,
-        file_size_bytes=destination.stat().st_size,
-        sha256=source_hash,
-        **metadata,
-    )
+    finally:
+        staging.unlink(missing_ok=True)
 
 
 def resolve_asset_path(asset):

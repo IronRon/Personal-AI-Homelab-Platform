@@ -1,0 +1,74 @@
+<!doctype html>
+<html
+  data-composition-variables='[{"id":"accent","type":"color","label":"Accent color","default":"#ff4b93"}]'
+>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        width: 1920px;
+        height: 1080px;
+        margin: 0;
+        overflow: hidden;
+        background: #10102a;
+      }
+      #root {
+        position: relative;
+        width: 1920px;
+        height: 1080px;
+        background:
+          radial-gradient(ellipse at 50% 54%, #27234b 0%, #171630 44%, #10102a 78%);
+      }
+      .stage {
+        position: absolute;
+        inset: 180px;
+        border: 12px solid var(--accent, #ff4b93);
+        box-shadow: 0 0 48px color-mix(in srgb, var(--accent, #ff4b93), transparent 55%);
+      }
+      .cabinet {
+        position: absolute;
+        left: 650px;
+        top: 400px;
+        width: 620px;
+        height: 280px;
+        border: 18px solid var(--accent, #ff4b93);
+        background: #191936;
+        box-shadow: 0 0 0 12px #29264b, 0 0 48px color-mix(in srgb, var(--accent, #ff4b93), transparent 45%);
+      }
+      .eye {
+        position: absolute;
+        top: 50px;
+        width: 140px;
+        height: 140px;
+        background: var(--accent, #ff4b93);
+      }
+      .eye.left { left: 62px; }
+      .eye.right { right: 62px; }
+      .mouth {
+        position: absolute;
+        left: 242px;
+        bottom: 40px;
+        width: 100px;
+        height: 28px;
+        background: var(--accent, #ff4b93);
+      }
+      .clip {
+        position: absolute;
+        inset: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="root" data-start="0" data-width="1920" data-height="1080">
+      <div class="clip" data-start="0" data-duration="1" data-track-index="0">
+        <div class="stage"></div>
+        <div class="cabinet">
+          <div class="eye left"></div>
+          <div class="eye right"></div>
+          <div class="mouth"></div>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>
