@@ -1,0 +1,14 @@
+.guided { max-width: 62rem; overflow-wrap: anywhere; }
+.guided .video-panel { margin: 1.25rem 0; min-width: 0; }
+.guided fieldset { min-width: 0; margin: 1rem 0; padding: 1rem; border: 1px solid #64748b; border-radius: .5rem; }
+.guided legend { padding: 0 .35rem; font-weight: 700; }
+.guided input, .guided select, .guided button { max-width: 100%; }
+.guided input[type=number], .guided select { width: min(100%, 22rem); }
+.guided label { overflow-wrap: anywhere; }
+.guided code { overflow-wrap: anywhere; }
+.guided progress { width: min(100%, 22rem); vertical-align: middle; }
+.guided a:focus-visible, .guided button:focus-visible, .guided input:focus-visible, .guided select:focus-visible {
+  outline: 3px solid #ffdc79; outline-offset: 3px;
+}
+.guided button:disabled { opacity: .6; cursor: not-allowed; }
+.guided form + form { margin-top: .75rem; }

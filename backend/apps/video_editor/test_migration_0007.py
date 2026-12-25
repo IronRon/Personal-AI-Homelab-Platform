@@ -1,4 +1,6 @@
 from datetime import timedelta
+import unittest
+from unittest.mock import patch
 
 from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
@@ -12,17 +14,16 @@ class ActiveJobMigrationTests(TransactionTestCase):
 
     def setUp(self):
         super().setUp()
+        self.addCleanup(self.restore_current_migrations)
         MigrationExecutor(connection).migrate([self.migrate_from])
         old_apps = MigrationExecutor(connection).loader.project_state([self.migrate_from]).apps
         self.Project = old_apps.get_model('video_editor', 'VideoProject')
         self.Asset = old_apps.get_model('video_editor', 'MediaAsset')
         self.Job = old_apps.get_model('video_editor', 'VideoJob')
 
-    def tearDown(self):
-        try:
-            MigrationExecutor(connection).migrate([self.migrate_to])
-        finally:
-            super().tearDown()
+    def restore_current_migrations(self):
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes('video_editor'))
 
     def upgrade(self):
         MigrationExecutor(connection).migrate([self.migrate_to])
@@ -131,3 +132,50 @@ class ActiveJobMigrationTests(TransactionTestCase):
     def test_empty_database_upgrades(self):
         Job, _ = self.upgrade()
         self.assertFalse(Job.objects.exists())
+
+
+class MigrationCleanupTests(TransactionTestCase):
+    def assert_current_schema(self):
+        executor = MigrationExecutor(connection)
+        leaves = executor.loader.graph.leaf_nodes('video_editor')
+        self.assertTrue(leaves)
+        self.assertEqual(executor.migration_plan(leaves), [])
+        with connection.cursor() as cursor:
+            tables = connection.introspection.table_names(cursor)
+            self.assertIn('video_editor_videorun', tables)
+            columns = connection.introspection.get_table_description(
+                cursor, 'video_editor_videojob',
+            )
+        self.assertIn('phase_id', {column.name for column in columns})
+
+    def test_cleanup_restores_leaves_after_test_failure(self):
+        probe = ActiveJobMigrationTests('test_empty_database_upgrades')
+        result = unittest.TestResult()
+        with patch.object(
+            ActiveJobMigrationTests, 'test_empty_database_upgrades',
+            side_effect=AssertionError('synthetic test failure'),
+        ):
+            probe(result)
+        self.assertEqual(len(result.failures), 1)
+        self.assertEqual(result.errors, [])
+        self.assert_current_schema()
+
+    def test_cleanup_restores_leaves_after_setup_failure(self):
+        probe = ActiveJobMigrationTests('test_empty_database_upgrades')
+        result = unittest.TestResult()
+        real_executor = MigrationExecutor
+        calls = 0
+
+        def fail_after_downgrade(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError('synthetic setup failure')
+            return real_executor(*args, **kwargs)
+
+        with patch(__name__ + '.MigrationExecutor', side_effect=fail_after_downgrade):
+            probe(result)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn('synthetic setup failure', result.errors[0][1])
+        self.assertEqual(result.failures, [])
+        self.assert_current_schema()

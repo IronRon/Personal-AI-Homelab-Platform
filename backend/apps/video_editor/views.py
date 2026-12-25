@@ -1,27 +1,38 @@
 from pathlib import Path
 from functools import wraps
+import hashlib
+import hmac
+import os
+import re
+import stat
 
 from django.conf import settings
 from django.contrib import messages
 from django.core.exceptions import ValidationError
-from django.db import OperationalError, transaction
-from django.http import FileResponse, Http404, HttpResponse
+from django.db import IntegrityError, OperationalError, transaction
+from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.db.models import Sum, F, ExpressionWrapper, DecimalField
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
 from .forms import (
     AudioAnalysisForm, BatchImportAssetForm, DraftRequestForm, FrameExtractionForm,
-    ImportAssetForm, RenderOptionsForm, SyncOffsetForm, VideoClipForm, VideoPairingForm, VideoProjectForm,
+    GuidedCreateForm, GuidedDecisionForm, GuidedTrackForm, ImportAssetForm, RenderOptionsForm,
+    SyncOffsetForm, VideoClipForm, VideoPairingForm, VideoProjectForm,
 )
-from .models import DraftSuggestion, MediaAsset, VideoDraft, VideoFrame, VideoJob, VideoPairing, VideoProject
+from .models import (
+    DraftSuggestion, MediaAsset, VideoDraft, VideoFrame, VideoJob, VideoPairing, VideoProject, VideoRun,
+    VideoRunPhase, WorkflowStateConflict,
+)
+from .services import automated_run
 from .services.drafting import build_draft_chunks
 from .services.edit_plans import EditPlanValidationError, build_stub_edit_plan
 from .services.frames import _asset_frames_dir, frame_timestamps
-from .services.jobs import QueueConflict, enqueue_audio_analysis, enqueue_draft, enqueue_frame_extraction, enqueue_render, enqueue_transcription
+from .services.jobs import LEGACY_JOB_FAILURE_MESSAGE, QueueConflict, enqueue_audio_analysis, enqueue_draft, enqueue_frame_extraction, enqueue_render, enqueue_transcription
 from .services.media import import_from_inbox, list_inbox_files, storage_root
 from .services.pairing import assess_pair_confidence, suggest_facecam_pair
+from .services.run_render import run_output_path
 from .services.transcription import transcript_to_srt
 from .services.workflow import lock_project, next_clip_position
 
@@ -96,6 +107,238 @@ def project_list(request):
         'projects': projects,
         'video_editor_ui': True,
     })
+
+
+def how_it_works(request):
+    """Render the static workflow guide without loading project or job data."""
+    return render(request, 'video_editor/how_it_works.html', {
+        'video_editor_ui': True,
+    })
+
+
+@require_http_methods(['GET', 'POST'])
+def guided_runs(request, project_id):
+    project = get_object_or_404(VideoProject, pk=project_id)
+    try:
+        files = list_inbox_files()
+    except OSError:
+        return HttpResponse('The video inbox is unavailable. Check local storage and try again.', status=503)
+    form = GuidedCreateForm(
+        request.POST if request.method == 'POST' else None, available_files=files,
+        initial={'target_seconds': project.target_duration_seconds},
+    )
+    if request.method == 'POST' and form.is_valid():
+        try:
+            run = automated_run.create_automated_run(
+                project.pk, form.cleaned_data['recordings'],
+                idempotency_key=str(form.cleaned_data['idempotency_key']), create_authorized=True,
+                target_duration_seconds=form.cleaned_data['target_seconds'],
+            )
+        except automated_run.AutoRunError as exc:
+            form.add_error(None, str(exc))
+        except (IntegrityError, OperationalError, WorkflowStateConflict):
+            form.add_error(None, 'The run could not be queued. Refresh and try again.')
+        else:
+            return redirect('video_guided_run', project_id=project.pk, run_id=run.pk)
+    _prepare_form(form)
+    return render(request, 'video_editor/guided_create.html', {
+        'project': project, 'form': form, 'files': files,
+        'runs': project.runs.order_by('-created_at')[:50],
+        'form_error_summary': _form_error_summary(form, 'Create video', 'guided-create'),
+        'video_editor_ui': True,
+    })
+
+
+def _guided_status(project_id, run_id):
+    try:
+        return automated_run.get_automated_run_status(project_id, run_id)
+    except VideoRun.DoesNotExist as exc:
+        raise Http404 from exc
+
+
+def _guided_details(project_id, run_id):
+    try:
+        return automated_run.get_run_decision_details(project_id, run_id)
+    except VideoRun.DoesNotExist as exc:
+        raise Http404 from exc
+
+
+def _guided_run_page(request, project, run_id, *, form=None):
+    status = _guided_status(project.pk, run_id)
+    try:
+        details = _guided_details(project.pk, run_id)
+    except (ValueError, VideoRunPhase.DoesNotExist):
+        details = None
+        messages.error(request, 'Decision details are unavailable. Refresh or create a new run.')
+    if details and details['kind'] in ('roles', 'sources') and form is None:
+        form = GuidedDecisionForm(details=details)
+    if form:
+        _prepare_form(form)
+    return render(request, 'video_editor/guided_run.html', {
+        'project': project, 'status': status, 'details': details, 'form': form,
+        'rows': form.display_rows() if form else [],
+        'form_error_summary': _form_error_summary(form, 'Confirm sources', 'guided-decision') if form else None,
+        'video_editor_ui': True,
+    })
+
+
+@require_GET
+def guided_run(request, project_id, run_id):
+    project = get_object_or_404(VideoProject, pk=project_id)
+    return _guided_run_page(request, project, run_id)
+
+
+@require_GET
+def guided_run_status(request, project_id, run_id):
+    status = _guided_status(project_id, run_id)
+    # Keep this delivery boundary independent of any future service DTO additions.
+    keys = ('id', 'status', 'revision', 'message', 'progress', 'warnings', 'error',
+            'created_at', 'started_at', 'completed_at')
+    phase_keys = ('id', 'name', 'status', 'revision', 'progress', 'message',
+                  'warnings', 'error', 'started_at', 'completed_at')
+    decision_keys = ('kind', 'message', 'phase_id', 'retryable', 'interrupted', 'cancel_was_requested')
+    flag_keys = ('can_cancel', 'can_retry', 'can_edit_tracks', 'has_recorded_output',
+                 'validation_pending', 'media_validation_deferred')
+    result = {key: status[key] for key in keys}
+    result['phases'] = [{key: phase[key] for key in phase_keys} for phase in status['phases']]
+    result['decision'] = (
+        {key: status['decision'][key] for key in decision_keys} if status['decision'] else None
+    )
+    result['flags'] = {key: status['flags'][key] for key in flag_keys}
+    response = JsonResponse(result)
+    response['Cache-Control'] = 'no-store'
+    return response
+
+
+@require_POST
+def guided_decision(request, project_id, run_id):
+    project = get_object_or_404(VideoProject, pk=project_id)
+    try:
+        details = _guided_details(project_id, run_id)
+    except (ValueError, VideoRunPhase.DoesNotExist):
+        messages.error(request, 'Decision details are unavailable. Refresh or create a new run.')
+        return redirect('video_guided_run', project_id=project_id, run_id=run_id)
+    if not details or details['kind'] not in ('roles', 'sources'):
+        messages.error(request, 'This decision is no longer available. Refresh the run.')
+        return redirect('video_guided_run', project_id=project_id, run_id=run_id)
+    form = GuidedDecisionForm(request.POST, details=details)
+    if form.is_valid():
+        try:
+            success = automated_run.resolve_run_decision(
+                project_id, run_id, form.cleaned_data['revision'], form.answer(),
+            )
+        except automated_run.AutoRunError as exc:
+            form.add_error(None, str(exc))
+        except (ValueError, IntegrityError, OperationalError, WorkflowStateConflict, VideoRunPhase.DoesNotExist):
+            form.add_error(None, 'The decision could not be saved. Refresh and try again.')
+        else:
+            if success:
+                return redirect('video_guided_run', project_id=project_id, run_id=run_id)
+            form.add_error(None, 'The run changed. Refresh before confirming your choices.')
+    return _guided_run_page(request, project, run_id, form=form)
+
+
+@require_POST
+def guided_run_action(request, project_id, run_id, action):
+    get_object_or_404(VideoRun, pk=run_id, project_id=project_id)
+    if action not in ('retry', 'cancel'):
+        raise Http404
+    try:
+        revision = int(request.POST.get('revision', ''))
+        if not 0 <= revision <= 9223372036854775807:
+            raise ValueError
+    except ValueError:
+        messages.error(request, 'Invalid revision. Refresh the run and try again.')
+    else:
+        try:
+            service = automated_run.retry_automated_run if action == 'retry' else automated_run.cancel_automated_run
+            success = service(project_id, run_id, revision)
+        except automated_run.AutoRunError as exc:
+            messages.error(request, str(exc))
+        except (ValueError, IntegrityError, OperationalError, WorkflowStateConflict, VideoRunPhase.DoesNotExist):
+            messages.error(request, 'The action could not be validated. Refresh and try again.')
+        else:
+            if success:
+                messages.success(request, 'Retry validation queued.' if action == 'retry' else 'Cancellation requested.')
+            else:
+                messages.error(request, 'The run changed or this action is unavailable. Refresh and try again.')
+    return redirect('video_guided_run', project_id=project_id, run_id=run_id)
+
+
+@require_http_methods(['GET', 'POST'])
+def guided_tracks(request, project_id, run_id):
+    project = get_object_or_404(VideoProject, pk=project_id)
+    try:
+        controls = automated_run.get_run_tracks(project_id, run_id)
+    except VideoRun.DoesNotExist as exc:
+        raise Http404 from exc
+    except (ValueError, VideoRunPhase.DoesNotExist):
+        messages.error(request, 'Track controls are unavailable. Refresh the run or check its output.')
+        return redirect('video_guided_run', project_id=project_id, run_id=run_id)
+    form = GuidedTrackForm(request.POST if request.method == 'POST' else None, controls=controls)
+    if request.method == 'POST' and form.is_valid():
+        try:
+            run = automated_run.create_track_revision(
+                project_id, run_id, form.cleaned_data['revision'],
+                idempotency_key=str(form.cleaned_data['idempotency_key']), adjustments=form.adjustments(),
+                audio_levels={'gameplay': str(form.cleaned_data['gameplay_gain']),
+                              'camera': str(form.cleaned_data['camera_gain'])},
+                render_authorized=True,
+            )
+        except automated_run.AutoRunError as exc:
+            form.add_error(None, str(exc))
+        except (ValueError, IntegrityError, OperationalError, WorkflowStateConflict, VideoRunPhase.DoesNotExist):
+            form.add_error(None, 'Track settings could not be validated. Refresh and try again.')
+        else:
+            return redirect('video_guided_run', project_id=project_id, run_id=run.pk)
+    _prepare_form(form)
+    return render(request, 'video_editor/guided_tracks.html', {
+        'project': project, 'run_id': run_id, 'controls': controls, 'form': form,
+        'rows': form.display_rows(), 'video_editor_ui': True,
+        'form_error_summary': _form_error_summary(form, 'Render revised tracks', 'guided-tracks'),
+    })
+
+
+@require_GET
+def guided_download(request, project_id, run_id):
+    job = VideoJob.objects.filter(
+        project_id=project_id, phase__run_id=run_id, phase__run__project_id=project_id,
+        phase__run__status=VideoRun.COMPLETED, phase__name='render', phase__status=VideoRunPhase.COMPLETED,
+        job_type=VideoJob.RENDER, status=VideoJob.COMPLETED,
+    ).order_by('-pk').first()
+    if job is None:
+        raise Http404
+    if not isinstance(job.output_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', job.output_sha256):
+        raise Http404
+    try:
+        root = storage_root()
+        path = run_output_path(project_id, run_id, job.pk)
+        if (job.output_relative_path != path.relative_to(root).as_posix()
+                or path.resolve() != path or path.is_symlink()):
+            raise Http404
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        source = os.fdopen(fd, 'rb')
+        try:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size == 0:
+                raise Http404
+            digest = hashlib.sha256()
+            for block in iter(lambda: source.read(1024 * 1024), b''):
+                digest.update(block)
+            verified = os.fstat(source.fileno())
+            if (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns) != (
+                verified.st_dev, verified.st_ino, verified.st_size, verified.st_mtime_ns, verified.st_ctime_ns,
+            ):
+                raise Http404
+            if not hmac.compare_digest(digest.hexdigest(), job.output_sha256):
+                raise Http404
+            source.seek(0)
+        except (OSError, Http404):
+            source.close()
+            raise
+    except (OSError, ValueError, RuntimeError):
+        raise Http404
+    return FileResponse(source, as_attachment=True, filename='video-run.mp4', content_type='video/mp4')
 
 
 def project_create(request):
@@ -271,6 +514,11 @@ def project_detail(request, project_id, *, bound_forms=None, error_form=None, er
                 stub_draft_error = str(exc)
     if error_form is not None:
         _prepare_form(error_form)
+    recent_jobs = list(project.jobs.select_related('asset')[:10])
+    for job in recent_jobs:
+        # Older manual jobs may contain raw tool/provider exceptions. Preserve
+        # their stored history, but never render it on this public page.
+        job.display_error_message = job.error_message if job.phase_id else LEGACY_JOB_FAILURE_MESSAGE
     return render(request, 'video_editor/project_detail.html', {
         'project': project,
         'video_editor_ui': True,
@@ -291,7 +539,7 @@ def project_detail(request, project_id, *, bound_forms=None, error_form=None, er
         'targeted_transition_rows': targeted_transition_rows,
         'latest_draft_applied_count': latest_draft_applied_count,
         'approved_render_proposals': approved_render_proposals,
-        'jobs': project.jobs.select_related('asset')[:10],
+        'jobs': recent_jobs,
         'gameplay_assets': gameplay_assets,
         'facecam_assets': project.assets.filter(role=MediaAsset.FACECAM),
         'other_assets': project.assets.exclude(role__in=(MediaAsset.GAMEPLAY, MediaAsset.FACECAM)),

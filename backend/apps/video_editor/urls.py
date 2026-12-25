@@ -4,8 +4,16 @@ from . import views
 
 urlpatterns = [
     path('', views.project_list, name='video_project_list'),
+    path('how-it-works/', views.how_it_works, name='video_how_it_works'),
     path('new/', views.project_create, name='video_project_create'),
     path('<uuid:project_id>/', views.project_detail, name='video_project_detail'),
+    path('<uuid:project_id>/guided/', views.guided_runs, name='video_guided_runs'),
+    path('<uuid:project_id>/guided/<uuid:run_id>/', views.guided_run, name='video_guided_run'),
+    path('<uuid:project_id>/guided/<uuid:run_id>/status/', views.guided_run_status, name='video_guided_run_status'),
+    path('<uuid:project_id>/guided/<uuid:run_id>/decision/', views.guided_decision, name='video_guided_decision'),
+    path('<uuid:project_id>/guided/<uuid:run_id>/action/<str:action>/', views.guided_run_action, name='video_guided_action'),
+    path('<uuid:project_id>/guided/<uuid:run_id>/tracks/', views.guided_tracks, name='video_guided_tracks'),
+    path('<uuid:project_id>/guided/<uuid:run_id>/download/', views.guided_download, name='video_guided_download'),
     path('<uuid:project_id>/draft/ollama/', views.generate_ollama_draft, name='video_generate_ollama_draft'),
     path('<uuid:project_id>/draft/suggestions/<int:suggestion_id>/add/', views.add_draft_suggestion, name='video_add_draft_suggestion'),
     path(

@@ -26,6 +26,8 @@ build/
 .eggs/
 
 # Django and local application data
+logs/
+diagnostics/
 *.log
 *.sqlite3
 db.sqlite3

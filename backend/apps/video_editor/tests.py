@@ -389,7 +389,11 @@ class TranscriptionTests(TestCase):
                 run_next_job()
         job.refresh_from_db()
         self.assertEqual(job.status, VideoJob.FAILED)
-        self.assertIn('model missing', job.error_message)
+        self.assertEqual(job.error_message, (
+            'This video job failed. Check local tools, model setup, source availability and storage, '
+            'then queue it again. An administrator can inspect private diagnostics.'
+        ))
+        self.assertNotIn('model missing', job.error_message)
         self.assertEqual(self.asset.transcript.segments.get().text, 'Previous speech')
 
     def test_source_is_project_scoped_and_requires_audio(self):
@@ -488,7 +492,11 @@ class FrameExtractionTests(TestCase):
         self.assertTrue(all((self.root / frame.relative_path).is_file() for frame in old_frames))
         job = VideoJob.objects.filter(job_type=VideoJob.EXTRACT_FRAMES).latest('id')
         self.assertEqual(job.status, VideoJob.FAILED)
-        self.assertIn('frame failed', job.error_message)
+        self.assertEqual(job.error_message, (
+            'This video job failed. Check local tools, model setup, source availability and storage, '
+            'then queue it again. An administrator can inspect private diagnostics.'
+        ))
+        self.assertNotIn('frame failed', job.error_message)
 
     def test_database_failure_preserves_previous_set_and_removes_new_files(self):
         self.client.post(self.url, {'interval_seconds': '10'})
@@ -622,7 +630,11 @@ class AudioAnalysisTests(TestCase):
             self.assertTrue(run_next_job())
         job = VideoJob.objects.latest('id')
         self.assertEqual(job.status, VideoJob.FAILED)
-        self.assertIn('decode failed', job.error_message)
+        self.assertEqual(job.error_message, (
+            'This video job failed. Check local tools, model setup, source availability and storage, '
+            'then queue it again. An administrator can inspect private diagnostics.'
+        ))
+        self.assertNotIn('decode failed', job.error_message)
         analysis.refresh_from_db()
         self.assertEqual(analysis.loud_threshold_db, Decimal('-12'))
         self.assertEqual(analysis.cues.get().start_seconds, Decimal('1'))
@@ -829,7 +841,11 @@ class OllamaDraftTests(TestCase):
         self.assertTrue(run_next_job())
         job = VideoJob.objects.get()
         self.assertEqual(job.status, VideoJob.FAILED)
-        self.assertIn('Ollama is unavailable', job.error_message)
+        self.assertEqual(job.error_message, (
+            'This video job failed. Check local tools, model setup, source availability and storage, '
+            'then queue it again. An administrator can inspect private diagnostics.'
+        ))
+        self.assertNotIn('Ollama is unavailable', job.error_message)
         self.assertFalse(VideoDraft.objects.exists())
 
     @patch('apps.video_editor.services.drafting.OllamaService.get_model_capabilities', return_value=frozenset({'completion'}))

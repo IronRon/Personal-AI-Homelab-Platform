@@ -388,5 +388,10 @@ class VideoAccessibilityTests(TestCase):
             response.content.index(b'Excluded moment'),
         )
         self.assertContains(response, 'Status: Failed. Render stopped')
-        self.assertContains(response, 'role="alert">Failure: Synthetic failure')
+        self.assertContains(response, (
+            'role="alert">Failure: This video job failed. Check local tools, model setup, '
+            'source availability and storage, then queue it again. '
+            'An administrator can inspect private diagnostics.'
+        ))
+        self.assertNotContains(response, 'Synthetic failure')
         self.assertContains(response, 'refresh this page to see the latest status')

@@ -1,0 +1,23 @@
+{% extends 'core/diagnostics_base.html' %}
+{% block diagnostic_content %}
+<h1>Run diagnostics</h1>
+<p><a href="">Refresh</a></p>
+<section aria-labelledby="run-heading">
+  <h2 id="run-heading">Run metadata</h2>
+  <p>Run ID: {{ run.id }}<br>Project ID: {{ run.project_id }}<br>State: {{ run.status }}<br>Revision: {{ run.revision }}
+    <br>Created: {{ run.created_at|default:'unknown' }}<br>Started: {{ run.started_at|default:'unknown' }}<br>Completed: {{ run.completed_at|default:'unknown' }}</p>
+  <h3>Phases</h3>
+  {% if phases_truncated %}<p>Phase metadata was truncated.</p>{% endif %}
+  <ol>{% for phase in phases %}
+    <li>Phase {{ phase.id }}: {{ phase.name }} — {{ phase.status }}, revision {{ phase.revision }}.
+      Started: {{ phase.started_at|default:'unknown' }}; completed: {{ phase.completed_at|default:'unknown' }}.</li>
+  {% empty %}<li>No phase metadata available; status is unknown.</li>{% endfor %}</ol>
+  <p>Stored state alone cannot establish why a worker stopped or whether a computer shut down.</p>
+  <form method="post" action="{% url 'diagnostics_export' run.id %}">
+    {% csrf_token %}<button class="button" type="submit">Download sanitized ZIP</button>
+  </form>
+  <p>The export contains bounded metadata and retained events; source paths and exception frames are excluded.</p>
+</section>
+{% if form.errors %}<p role="alert">Invalid page offset.</p>{% endif %}
+{% if result %}{% include 'core/diagnostics_events.html' %}{% endif %}
+{% endblock %}

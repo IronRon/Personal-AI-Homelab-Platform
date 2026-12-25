@@ -1,20 +1,27 @@
-import subprocess
+import hashlib
+import os
 import tempfile
+from contextvars import ContextVar
 from decimal import Decimal
 from pathlib import Path
 
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 
 from apps.video_editor.models import VideoJob
 from .media import resolve_asset_path, storage_root
 from .render_options import MAX_CROSSFADE_CLIPS, TRANSITION_DURATION_MS
 from .render_snapshot import load_render_snapshot_for_worker
+from .process_runner import ProcessCancelled, check_cancelled, run_process
 
 MAX_RENDER_COMMAND_SECONDS = 4 * 60 * 60
 MAX_RENDER_CLIPS = 500
 MAX_RENDER_DURATION_SECONDS = 4 * 60 * 60
 MAX_GRAPHIC_ARTIFACT_BYTES = 128 * 1024 * 1024
+RENDER_HASH_CHUNK_BYTES = 1024 * 1024
+_cancel_check = ContextVar('video_render_cancel_check', default=None)
+_unsupervised_graphics = ContextVar('video_render_unsupervised_graphics', default=None)
 
 
 def _ffmpeg_path():
@@ -27,14 +34,7 @@ def _ffmpeg_path():
 
 
 def _run(command, timeout=MAX_RENDER_COMMAND_SECONDS):
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False, timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError('FFmpeg exceeded the render command time limit.') from exc
-    if result.returncode != 0:
-        raise RuntimeError((result.stderr or 'FFmpeg failed.')[-3000:])
+    run_process(command, timeout=timeout, cancel_check=_cancel_check.get())
 
 
 def _render_one_clip(
@@ -130,6 +130,11 @@ def _render_graphic(*, preset_id, slot, duration_seconds, output_path):
     """Lazy adapter boundary; graphics.py owns renderer availability and CLI details."""
     from .graphics import render_graphic
 
+    # graphics.py is a separate, currently unsupervised Node/browser boundary.
+    # Never acknowledge a job cancellation after entering it.
+    state = _unsupervised_graphics.get()
+    if state is not None:
+        state[0] = True
     return render_graphic(
         preset_id=preset_id,
         slot=slot,
@@ -259,7 +264,124 @@ def _render_clip_groups(ffmpeg, clip_segments, clip_durations, boundary_modes, t
     return groups
 
 
+def _render_file_version(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _staged_output_checksum(path, cancel_check):
+    """Hash only completed staging, with bounded reads and cancellation points."""
+    digest = hashlib.sha256()
+    # Staging is owned/writable; Windows FlushFileBuffers needs a writable handle.
+    with Path(path).open('r+b') as source:
+        before = os.fstat(source.fileno())
+        while True:
+            check_cancelled(cancel_check)
+            chunk = source.read(RENDER_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+        # Flush media before the directory link and DB completion can be durable.
+        os.fsync(source.fileno())
+        after = os.fstat(source.fileno())
+    check_cancelled(cancel_check)
+    if _render_file_version(before) != _render_file_version(after):
+        raise RuntimeError('Render staging changed while computing its checksum.')
+    return digest.hexdigest(), after
+
+
+def _sync_render_directory(path):
+    # Python has no portable directory fsync on Windows; file fsync still applies.
+    if os.name == 'posix':
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def _finalize_job_output(job_id, staged_output, output, *, validate_locked=None,
+                         message='Highlight video exported successfully.',
+                         expected_project_id=None, cancel_check=None):
+    """Serialize cancellation vs completion, with exclusive publication.
+
+    CAS is the transaction's first DB operation (also serializes SQLite writers,
+    where select_for_update alone is ineffective). A failed link/commit rolls
+    back completion and removes only the artifact linked by this invocation.
+    Must own the commit, not run inside a caller's production transaction.
+    """
+    check = cancel_check if cancel_check is not None else _cancel_check.get()
+    output_sha256, staged_version = _staged_output_checksum(staged_output, check)
+    published = False
+    try:
+        with transaction.atomic(durable=True):
+            candidates = VideoJob.objects.filter(
+                pk=job_id, status__in=(VideoJob.QUEUED, VideoJob.RUNNING),
+                cancel_requested_at__isnull=True,
+            )
+            if expected_project_id is not None:
+                candidates = candidates.filter(project_id=expected_project_id)
+            changed = candidates.update(
+                status=VideoJob.COMPLETED, progress=100,
+                message=message,
+                output_relative_path=output.relative_to(storage_root()).as_posix(),
+                output_sha256=output_sha256,
+                completed_at=timezone.now(),
+            )
+            if not changed:
+                state = VideoJob.objects.filter(pk=job_id).values(
+                    'status', 'cancel_requested_at',
+                ).first()
+                if state and (state['cancel_requested_at'] or state['status'] == VideoJob.CANCELLED):
+                    raise ProcessCancelled()
+                raise RuntimeError('Render job is no longer active; output was not published.')
+            if validate_locked is not None:
+                validate_locked()
+            if _render_file_version(Path(staged_output).stat()) != _render_file_version(staged_version):
+                raise RuntimeError('Render staging changed before publication.')
+            os.link(staged_output, output)  # same-filesystem, atomic, no overwrite
+            published = True
+            if _render_file_version(output.stat()) != _render_file_version(staged_version):
+                raise RuntimeError('Render artifact changed during publication.')
+            _sync_render_directory(output.parent)
+    except BaseException:
+        if published:
+            _remove_owned_output(staged_output, output)
+        raise
+
+
+def _remove_owned_output(staged, output):
+    try:
+        if os.path.samestat(Path(staged).stat(), Path(output).stat()):
+            Path(output).unlink()
+    except FileNotFoundError:
+        pass
+
+
 def render_job(job_id):
+    # Lazy import: jobs imports this module while defining the shared contract.
+    from .jobs import JobCancellationAcknowledged, cancellation_requested
+
+    token = _cancel_check.set(lambda: cancellation_requested(job_id))
+    unsafe = [False]
+    graphics_token = _unsupervised_graphics.set(unsafe)
+    try:
+        try:
+            check_cancelled(_cancel_check.get())
+            _render_job(job_id)
+        except ProcessCancelled as exc:
+            # _render_job's TemporaryDirectory has exited and _run has reaped.
+            if unsafe[0]:
+                raise RuntimeError(
+                    'Cancellation pending: the graphics adapter cannot acknowledge '
+                    'owned Node/browser shutdown. Operator verification is required.'
+                ) from exc
+            raise JobCancellationAcknowledged() from exc
+    finally:
+        _unsupervised_graphics.reset(graphics_token)
+        _cancel_check.reset(token)
+
+
+def _render_job(job_id):
     job = VideoJob.objects.select_related('project').get(pk=job_id)
     project = job.project
     (
@@ -286,7 +408,9 @@ def render_job(job_id):
     render_dir.mkdir(parents=True, exist_ok=True)
     output = render_dir / f'highlights-{job.pk}.mp4'
 
-    with tempfile.TemporaryDirectory(prefix='video-render-', dir=str(project_root)) as temp_name:
+    # renders/ may be a separate mount from project_root. Stage beneath the
+    # destination directory so exclusive hard-link publication stays local.
+    with tempfile.TemporaryDirectory(prefix='video-render-', dir=str(render_dir)) as temp_name:
         temp_dir = Path(temp_name)
         segments = []
         if graphics['intro']:
@@ -416,12 +540,6 @@ def render_job(job_id):
         ])
         if not staged_output.is_file() or staged_output.stat().st_size == 0:
             raise RuntimeError('FFmpeg produced an empty render.')
-        staged_output.replace(output)
-
-    relative = output.relative_to(storage_root()).as_posix()
-    job.status = VideoJob.COMPLETED
-    job.progress = 100
-    job.message = 'Highlight video exported successfully.'
-    job.output_relative_path = relative
-    job.completed_at = timezone.now()
-    job.save(update_fields=['status', 'progress', 'message', 'output_relative_path', 'completed_at'])
+        _finalize_job_output(
+            job.pk, staged_output, output, expected_project_id=job.project_id,
+        )

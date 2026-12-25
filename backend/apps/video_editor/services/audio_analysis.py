@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from apps.video_editor.models import AudioAnalysis, AudioCue, VideoJob
 from .media import _executable, resolve_asset_path
+from .process_runner import check_cancelled, run_process
 
 SAMPLE_RATE = 16000
 CHANNELS = 2
@@ -27,10 +28,12 @@ def validate_thresholds(loud_db, quiet_db):
         raise ValueError('Thresholds must be between -100 and 0 dBFS, with quiet lower than loud.')
 
 
-def analyze_pcm(stream, duration, loud_db, quiet_db):
+def analyze_pcm(stream, duration, loud_db, quiet_db, *, cancel_check=None, quiet_min_seconds=2):
     validate_thresholds(loud_db, quiet_db)
     if duration is None or not duration.is_finite() or duration <= 0:
         raise ValueError('The recording has no valid duration.')
+    if type(quiet_min_seconds) is not int or not 0 <= quiet_min_seconds <= 2:
+        raise ValueError('Quiet range minimum must be zero, one or two seconds.')
 
     loud_amplitude = 32768 * 10 ** (float(loud_db) / 20)
     quiet_power = (32768 * 10 ** (float(quiet_db) / 20)) ** 2
@@ -41,13 +44,14 @@ def analyze_pcm(stream, duration, loud_db, quiet_db):
 
     def finish(kind, stop):
         start = active.pop(kind)
-        if kind == AudioCue.QUIET and stop - start < 2:
+        if kind == AudioCue.QUIET and stop - start < quiet_min_seconds:
             return
         if len(cues) >= MAX_CUES:
             raise RuntimeError(f'Audio analysis exceeded the limit of {MAX_CUES} cues.')
         cues.append((kind, start, stop))
 
     while True:
+        check_cancelled(cancel_check)
         chunk = stream.read(WINDOW_BYTES)
         if not chunk:
             break
@@ -78,7 +82,7 @@ def analyze_pcm(stream, duration, loud_db, quiet_db):
     return sorted(cues, key=lambda cue: (cue[1], cue[0])), end
 
 
-def analyze_recording(path, duration, loud_db, quiet_db):
+def analyze_recording(path, duration, loud_db, quiet_db, *, cancel_check=None, quiet_min_seconds=2):
     validate_thresholds(loud_db, quiet_db)
     if duration is None or duration <= 0 or duration > MAX_ANALYSIS_DURATION_SECONDS:
         raise ValueError('Audio analysis is bounded to recordings of four hours or less.')
@@ -90,11 +94,37 @@ def analyze_recording(path, duration, loud_db, quiet_db):
         '-ar', str(SAMPLE_RATE), '-c:a', 'pcm_s16le',
         '-f', 's16le', 'pipe:1',
     ]
+    if cancel_check is not None:
+        # A regular bounded PCM file avoids a blocking pipe read preventing
+        # cancellation. The supervisor owns, stops and reaps the decoder tree.
+        with tempfile.TemporaryDirectory(prefix='video-audio-') as tmp:
+            from pathlib import Path
+            pcm = Path(tmp) / 'decoded.pcm'
+
+            def monitor():
+                if pcm.exists() and pcm.stat().st_size > int(duration + 1) * WINDOW_BYTES:
+                    raise RuntimeError('Decoded audio exceeded its bounded size.')
+                return cancel_check()
+
+            run_process(command[:-1] + [str(pcm)], cancel_check=monitor)
+            with pcm.open('rb') as stream:
+                cues, analyzed = analyze_pcm(
+                    stream, duration, loud_db, quiet_db, cancel_check=cancel_check,
+                    quiet_min_seconds=quiet_min_seconds,
+                )
+            if analyzed <= 0 or duration - analyzed > Decimal('0.100'):
+                raise RuntimeError('Audio decoding did not cover the full recording.')
+            return cues, analyzed
     with tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr)
         try:
             with process.stdout as stream:
-                cues, analyzed_duration = analyze_pcm(stream, duration, loud_db, quiet_db)
+                if quiet_min_seconds == 2:
+                    cues, analyzed_duration = analyze_pcm(stream, duration, loud_db, quiet_db)
+                else:
+                    cues, analyzed_duration = analyze_pcm(
+                        stream, duration, loud_db, quiet_db, quiet_min_seconds=quiet_min_seconds,
+                    )
             returncode = process.wait()
             if returncode:
                 stderr.seek(0)

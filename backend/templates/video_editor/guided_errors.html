@@ -1,0 +1,6 @@
+{% if form_error_summary %}
+  <section class="video-error-summary" role="alert" tabindex="-1" autofocus>
+    <h2>Please correct these errors</h2>
+    <ul>{% for item in form_error_summary.entries %}<li><a href="#{{ item.target }}">{{ item.label }}: {{ item.message }}</a></li>{% endfor %}</ul>
+  </section>
+{% endif %}

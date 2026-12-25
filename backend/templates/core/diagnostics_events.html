@@ -1,0 +1,31 @@
+<section aria-labelledby="events-heading">
+  <h2 id="events-heading">Diagnostic timeline</h2>
+  <p>Newest first. This is a bounded, shifting snapshot; refresh manually. Older events may have expired or rotated, and pages may shift as events arrive.</p>
+  {% if result.unavailable %}
+    <p role="status">Diagnostic events are unavailable; event status is unknown.</p>
+  {% else %}
+    {% if result.truncated %}<p role="status">The scan was truncated; older events may be omitted.</p>{% endif %}
+    <ol>
+      {% for event in result.events %}
+        <li>
+          <strong>{{ event.event_type }}</strong> — {{ event.severity }} — {{ event.component }}
+          <br><time>{{ event.timestamp }}</time>
+          {% if event.project_id %}<br>Project ID: {{ event.project_id }}{% endif %}
+          {% if event.run_id %}<br>Run ID: {{ event.run_id }}{% endif %}
+          {% if event.phase_id %}<br>Phase ID: {{ event.phase_id }}{% endif %}
+          {% if event.job_id %}<br>Job ID: {{ event.job_id }}{% endif %}
+          {% if event.request_id %}<br>Request ID: {{ event.request_id }}{% endif %}
+          {% for key, value in event.fields.items %}<br>{{ key }}: {{ value }}{% endfor %}
+          {% if event.exception %}
+            <br>Exception class: {{ event.exception.class }}
+            {% for frame in event.exception.frames %}<br>Sanitized frame: {{ frame.file }}:{{ frame.line }} ({{ frame.function }}){% endfor %}
+          {% endif %}
+        </li>
+      {% empty %}<li>No matching retained events. Earlier events may have expired or rotated.</li>{% endfor %}
+    </ol>
+    <nav aria-label="Diagnostic event pages">
+      {% if paging.previous %}<a href="{{ paging.previous }}">Previous page</a>{% endif %}
+      {% if paging.next %}<a href="{{ paging.next }}">Next page</a>{% endif %}
+    </nav>
+  {% endif %}
+</section>

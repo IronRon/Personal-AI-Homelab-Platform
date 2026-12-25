@@ -7,6 +7,7 @@ from django.utils import timezone
 from apps.video_editor.models import Transcript, TranscriptSegment, VideoJob
 from .edit_plans import TranscriptSegment as ValidatedSegment
 from .media import resolve_asset_path
+from .process_runner import check_cancelled
 
 MAX_TRANSCRIPTION_DURATION_SECONDS = 4 * 60 * 60
 MAX_TRANSCRIPT_SEGMENTS = 100000
@@ -14,7 +15,11 @@ MAX_TRANSCRIPT_TEXT_BYTES = 8 * 1024 * 1024
 MAX_SEGMENT_TEXT_BYTES = 4096
 
 
-def transcribe_recording(path, model_name):
+def transcribe_recording(path, model_name, *, cancel_check=None,
+                         max_segments=MAX_TRANSCRIPT_SEGMENTS):
+    check_cancelled(cancel_check)
+    if type(max_segments) is not int or not 1 <= max_segments <= MAX_TRANSCRIPT_SEGMENTS:
+        raise ValueError('Invalid transcription evidence limit.')
     try:
         from faster_whisper import WhisperModel
     except ImportError as exc:
@@ -27,6 +32,7 @@ def transcribe_recording(path, model_name):
     validated = []
     total_text_bytes = 0
     for segment in segments:
+        check_cancelled(cancel_check)
         text = segment.text.strip()
         if not text:
             continue
@@ -34,13 +40,14 @@ def transcribe_recording(path, model_name):
         if text_bytes > MAX_SEGMENT_TEXT_BYTES:
             raise RuntimeError('A transcription segment exceeds the text-size limit.')
         total_text_bytes += text_bytes
-        if len(validated) >= MAX_TRANSCRIPT_SEGMENTS or total_text_bytes > MAX_TRANSCRIPT_TEXT_BYTES:
+        if len(validated) >= max_segments or total_text_bytes > MAX_TRANSCRIPT_TEXT_BYTES:
             raise RuntimeError('Transcription exceeded its bounded segment or text-size limit.')
         validated.append(ValidatedSegment(
             start_seconds=Decimal(str(segment.start)).quantize(Decimal('0.001')),
             end_seconds=Decimal(str(segment.end)).quantize(Decimal('0.001')),
             text=text,
         ))
+    check_cancelled(cancel_check)
     return info.language or '', validated
 
 

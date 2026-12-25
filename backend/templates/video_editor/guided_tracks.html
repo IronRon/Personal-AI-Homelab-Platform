@@ -1,0 +1,30 @@
+{% extends 'base.html' %}
+{% load static %}
+{% block title %}Tracks | {{ project.name }}{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'video_editor/guided.css' %}">
+<div class="guided">
+  <p><a href="{% url 'video_guided_run' project.pk run_id %}">← Run status</a></p>
+  <h1>Generated tracks</h1>
+  <p>Clips are in chronological order. Trims use source seconds and stay within the generated range. Camera offset is in milliseconds; positive means camera starts later. Gains are linear amplitude, not dB.</p>
+  <p>Rendering creates a separate run and preserves this export. The worker validates source files in the background before rendering; no new model draft is requested.</p>
+  {% include 'video_editor/guided_errors.html' %}
+  <form method="post" id="guided-tracks" class="video-panel">
+    {% csrf_token %}{{ form.revision }}{{ form.idempotency_key }}
+    {% for row in rows %}
+      <fieldset><legend>Clip {{ forloop.counter }}: {{ row.track.title }}</legend>
+        <p>Gameplay: {{ row.track.filename }}. Generated range {{ row.track.trim_min_seconds }}–{{ row.track.trim_max_seconds }} seconds.</p>
+        <p>Camera: {% if row.track.facecam_asset_id %}source {{ row.track.facecam_asset_id }}, offset {{ row.track.facecam_offset_ms }} ms{% else %}none{% endif %}. Gameplay and camera audio use the gains below.</p>
+        {% include 'video_editor/_field.html' with field=row.included %}
+        {% include 'video_editor/_field.html' with field=row.start %}
+        {% include 'video_editor/_field.html' with field=row.end %}
+      </fieldset>
+    {% endfor %}
+    <fieldset><legend>Audio levels</legend>
+      {% include 'video_editor/_field.html' with field=form.gameplay_gain %}
+      {% include 'video_editor/_field.html' with field=form.camera_gain %}
+    </fieldset>
+    <button class="button" type="submit">Authorize and render separate revision</button>
+  </form>
+</div>
+{% endblock %}

@@ -1,0 +1,59 @@
+{% extends 'base.html' %}
+{% load static %}
+{% block title %}Guided run | {{ project.name }}{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'video_editor/guided.css' %}">
+<div class="guided">
+  <p><a href="{% url 'video_guided_runs' project.pk %}">← Guided runs</a> · <a href="{% url 'video_project_detail' project.pk %}">Advanced editor</a></p>
+  <h1>Guided run</h1>
+  {% if user.is_authenticated and user.is_active and user.is_superuser %}<p><a href="{% url 'diagnostics_run' status.id %}">Run diagnostics</a></p>{% endif %}
+  <p>The local worker must be running: <code>python manage.py run_video_worker</code>. Ollama needs a local model with completion and vision. If a phase fails, check model availability, local transcription, FFmpeg and storage before retrying.</p>
+  <section class="video-panel" id="guided-status"{% if status.status == 'queued' or status.status == 'running' %} data-status-url="{% url 'video_guided_run_status' project.pk status.id %}" data-state="{{ status.status }}"{% endif %}>
+    <h2>Status</h2>
+    <p id="guided-status-text">{{ status.status|title }} — {{ status.message }}</p>
+    <p id="guided-status-live" aria-live="polite" aria-atomic="true"></p>
+    <label for="guided-progress">Run progress</label>
+    <progress id="guided-progress" max="100"{% if status.progress != None %} value="{{ status.progress }}"{% endif %}></progress>
+    <span id="guided-progress-label">{% if status.progress != None %}{{ status.progress }}%{% else %}Progress not available{% endif %}</span>
+    <p><a href="{% url 'video_guided_run' project.pk status.id %}">Refresh status</a></p>
+    {% if status.error %}<p class="video-error">{{ status.error }}</p>{% endif %}
+    {% if status.warnings %}<h3>Warnings</h3><ul>{% for warning in status.warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}
+    <h3>Phases</h3>
+    <ol>{% for phase in status.phases %}<li>{{ phase.name|title }} — {{ phase.status|title }}{% if phase.message %}: {{ phase.message }}{% endif %}{% if phase.error %}: {{ phase.error }}{% endif %}</li>{% endfor %}</ol>
+    {% if status.flags.can_cancel %}<form method="post" action="{% url 'video_guided_action' project.pk status.id 'cancel' %}">{% csrf_token %}<input type="hidden" name="revision" value="{{ status.revision }}"><button class="button secondary" type="submit">Cancel run</button></form>{% endif %}
+    {% if status.flags.can_retry %}<form method="post" action="{% url 'video_guided_action' project.pk status.id 'retry' %}">{% csrf_token %}<input type="hidden" name="revision" value="{{ status.revision }}"><button class="button" type="submit">Retry with background validation</button></form>{% endif %}
+    {% if status.status == 'completed' and status.flags.has_recorded_output %}<p><a class="button" href="{% url 'video_guided_download' project.pk status.id %}">Verify and download MP4</a></p><p>The download checks the saved file and checksum first.</p>{% endif %}
+    {% if status.flags.can_edit_tracks %}<p><a class="button secondary" href="{% url 'video_guided_tracks' project.pk status.id %}">View tracks and render a revision</a></p>{% endif %}
+  </section>
+  {% include 'video_editor/guided_errors.html' %}
+  {% if form and details %}
+  <section class="video-panel">
+    <h2>{{ details.prompt }}</h2>
+    {% for warning in details.warnings %}<p>{{ warning }}</p>{% endfor %}
+    {% if details.kind == 'sources' %}
+      <h3>Chronology evidence</h3><p>{{ details.chronology.reason }} ({{ details.chronology.confidence }})</p>
+      <ul>{% for source in details.sources %}<li>Source {{ source.asset_id }}: {{ source.filename }}{% if source.filename_truncated %} (name shortened){% endif %} — {{ source.role }}, embedded time {{ source.embedded_timestamp|default:'unknown' }}, duration {{ source.duration_seconds|default:'unknown' }} seconds</li>{% endfor %}</ul>
+      <h3>Pairing evidence</h3>
+      <ul>{% for evidence in details.pairing_evidence %}<li>Gameplay {{ evidence.gameplay_asset_id }}, camera {{ evidence.facecam_asset_id }}: {{ evidence.reason }} Overlap: {{ evidence.overlap_seconds|default_if_none:'unknown' }} seconds; offset: {{ evidence.offset_ms|default_if_none:'unknown' }} ms.</li>{% empty %}<li>No camera evidence.</li>{% endfor %}</ul>
+      {% if details.pairing_evidence_omitted %}<p>{{ details.pairing_evidence_omitted }} additional evidence items omitted; all cameras remain selectable.</p>{% endif %}
+    {% endif %}
+    <form method="post" id="guided-decision" action="{% url 'video_guided_decision' project.pk status.id %}">
+      {% csrf_token %}{{ form.revision }}
+      {% if details.kind == 'roles' %}
+        {% for row in rows %}<fieldset><legend>{{ row.filename }}</legend><p>{{ row.reason }}</p>{% include 'video_editor/_field.html' with field=row.field %}</fieldset>{% endfor %}
+      {% else %}
+        <p>Assign unique positions from 1 to {{ rows|length }}. Selecting the same camera for multiple recordings explicitly confirms that choice.</p>
+        {% for row in rows %}<fieldset><legend>{{ row.source.filename }} (source {{ row.source.asset_id }})</legend>
+          <p>Pairing confidence: {{ row.pair.confidence }}. {% for reason in row.pair.reasons %}{{ reason }} {% endfor %}</p>
+          {% include 'video_editor/_field.html' with field=row.position %}
+          {% include 'video_editor/_field.html' with field=row.camera %}
+          {% include 'video_editor/_field.html' with field=row.offset %}
+        </fieldset>{% endfor %}
+      {% endif %}
+      <button class="button" type="submit">Confirm and continue</button>
+    </form>
+  </section>
+  {% elif details %}<section class="video-panel"><h2>{{ details.prompt }}</h2></section>{% endif %}
+</div>
+{% if status.status == 'queued' or status.status == 'running' %}<script src="{% static 'video_editor/guided-status.js' %}" defer></script>{% endif %}
+{% endblock %}

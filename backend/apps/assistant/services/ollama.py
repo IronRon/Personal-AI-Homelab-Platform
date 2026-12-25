@@ -173,6 +173,9 @@ class OllamaService:
             "messages": validated_messages,
             "stream": False,
             "think": settings.OLLAMA_THINK,
+            "options": {
+                "num_ctx": settings.OLLAMA_NUM_CTX,
+            },
         }
         if tools:
             payload["tools"] = tools

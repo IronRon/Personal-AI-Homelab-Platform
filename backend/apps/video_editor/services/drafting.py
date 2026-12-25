@@ -716,7 +716,7 @@ def _auto_approval_block_reason(
     return ''
 
 
-def _validate_capabilities(service, include_vision):
+def validate_model_capabilities(service, include_vision=False):
     capabilities = service.get_model_capabilities()
     if capabilities is None or not isinstance(capabilities, (set, frozenset)):
         raise EditPlanValidationError('Ollama model capabilities are unknown; drafting was not started.')
@@ -725,6 +725,11 @@ def _validate_capabilities(service, include_vision):
     if include_vision and 'vision' not in capabilities:
         raise EditPlanValidationError('The configured Ollama model does not support vision.')
     return capabilities
+
+
+def _validate_capabilities(service, include_vision):
+    # Compatibility for the established detailed-editor path.
+    return validate_model_capabilities(service, include_vision)
 
 
 def draft_job(job_id):

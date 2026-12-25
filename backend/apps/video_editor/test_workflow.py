@@ -241,7 +241,11 @@ class PerSourceRenderWorkflowTests(TestCase):
         job.refresh_from_db()
         final_path = self.root / 'projects' / str(self.project.pk) / 'renders' / f'highlights-{job.pk}.mp4'
         self.assertEqual(job.status, VideoJob.FAILED)
-        self.assertIn('synthetic concat failure', job.error_message)
+        self.assertEqual(job.error_message, (
+            'This video job failed. Check local tools, model setup, source availability and storage, '
+            'then queue it again. An administrator can inspect private diagnostics.'
+        ))
+        self.assertNotIn('synthetic concat failure', job.error_message)
         self.assertFalse(final_path.exists())
         self.assertFalse(job.output_relative_path)
 

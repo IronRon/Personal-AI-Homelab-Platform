@@ -1,0 +1,18 @@
+{% extends 'base.html' %}
+{% block title %}Diagnostics{% endblock %}
+{% block content %}
+<style>
+  .diagnostics { overflow-wrap: anywhere; }
+  .diagnostics a { text-decoration: underline; }
+  .diagnostics :focus-visible { outline: 3px solid #facc15; outline-offset: 3px; }
+  .diagnostics section, .diagnostics nav { margin: 1.5rem 0; }
+  .diagnostics li { margin: .8rem 0; }
+  .diagnostics .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 1rem; }
+  .diagnostics .field label { display: block; }
+  .diagnostics .field input, .diagnostics .field select { max-width: 100%; }
+</style>
+<div class="diagnostics">
+  <p><a href="{% url 'diagnostics_system' %}">System diagnostics</a></p>
+  {% block diagnostic_content %}{% endblock %}
+</div>
+{% endblock %}

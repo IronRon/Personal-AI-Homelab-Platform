@@ -5,7 +5,7 @@ from pathlib import Path
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 
@@ -167,12 +167,14 @@ class VideoClip(models.Model):
 
 
 class VideoJob(models.Model):
+    AUTO_RUN = 'auto_run'
     RENDER = 'render'
     TRANSCRIBE = 'transcribe'
     EXTRACT_FRAMES = 'extract_frames'
     ANALYZE_AUDIO = 'analyze_audio'
     DRAFT = 'draft'
     JOB_TYPES = (
+        (AUTO_RUN, 'Automated video run phase'),
         (RENDER, 'Render highlight video'),
         (TRANSCRIBE, 'Transcribe recording'),
         (EXTRACT_FRAMES, 'Extract frames'),
@@ -183,22 +185,28 @@ class VideoJob(models.Model):
     RUNNING = 'running'
     COMPLETED = 'completed'
     FAILED = 'failed'
+    CANCELLED = 'cancelled'
     STATUS_CHOICES = (
         (QUEUED, 'Queued'),
         (RUNNING, 'Running'),
         (COMPLETED, 'Completed'),
         (FAILED, 'Failed'),
+        (CANCELLED, 'Cancelled'),
     )
 
     project = models.ForeignKey(VideoProject, on_delete=models.CASCADE, related_name='jobs')
+    phase = models.ForeignKey(
+        'VideoRunPhase', on_delete=models.SET_NULL, related_name='jobs', null=True, blank=True,
+    )
     asset = models.ForeignKey(
         MediaAsset, on_delete=models.CASCADE, related_name='jobs', null=True, blank=True,
     )
     job_type = models.CharField(max_length=30, choices=JOB_TYPES, default=RENDER)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=QUEUED)
-    progress = models.PositiveSmallIntegerField(default=0)
+    progress = models.PositiveSmallIntegerField(default=0, null=True, blank=True)
     message = models.CharField(max_length=500, blank=True)
     output_relative_path = models.CharField(max_length=500, blank=True)
+    output_sha256 = models.CharField(max_length=64, null=True, blank=True)
     frame_interval_seconds = models.PositiveIntegerField(null=True, blank=True)
     audio_loud_threshold_db = models.DecimalField(max_digits=4, decimal_places=1, null=True, blank=True)
     audio_quiet_threshold_db = models.DecimalField(max_digits=4, decimal_places=1, null=True, blank=True)
@@ -214,10 +222,20 @@ class VideoJob(models.Model):
     created_at = models.DateTimeField(default=timezone.now)
     started_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
+    cancel_requested_at = models.DateTimeField(null=True, blank=True)
+    worker_token = models.CharField(max_length=32, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+    lease_expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    requires_retry_validation = models.BooleanField(default=False)
 
     class Meta:
         ordering = ('-created_at',)
         constraints = [
+            models.UniqueConstraint(
+                fields=('phase',),
+                condition=Q(phase__isnull=False, status__in=('queued', 'running')),
+                name='video_one_active_job_per_phase',
+            ),
             # Partial unique indexes are supported by the project's SQLite and PostgreSQL backends.
             models.UniqueConstraint(
                 fields=('project',),
@@ -235,10 +253,20 @@ class VideoJob(models.Model):
         return f'{self.get_job_type_display()} - {self.get_status_display()}'
 
     def save(self, *args, **kwargs):
+        if self.asset_id and not MediaAsset.objects.filter(
+            pk=self.asset_id, project_id=self.project_id,
+        ).exists():
+            raise ValidationError('The job asset must belong to the same project.')
+        if self.phase_id and not VideoRunPhase.objects.filter(
+            pk=self.phase_id, run__project_id=self.project_id,
+        ).exists():
+            raise ValidationError('The job phase must belong to the same project.')
         if self.pk:
             previous = type(self).objects.filter(pk=self.pk).values(
                 'render_snapshot', 'render_snapshot_hash', 'render_snapshot_legacy',
                 'draft_render_options', 'draft_graphics_options', 'include_graphics',
+                'status', 'cancel_requested_at',
+                'worker_token', 'heartbeat_at', 'lease_expires_at',
             ).first()
             if previous and (
                 self.draft_render_options != previous['draft_render_options']
@@ -254,7 +282,219 @@ class VideoJob(models.Model):
                     or self.render_snapshot_legacy != previous['render_snapshot_legacy']
                 ):
                     raise ValidationError('A queued render snapshot is immutable once captured.')
+            # Legacy handlers save their own terminal state. Make that write a CAS:
+            # a cancellation accepted first must not be erased by a stale instance.
+            fields = kwargs.get('update_fields')
+            lease_fields = {'worker_token', 'heartbeat_at', 'lease_expires_at'}
+            if previous and self.worker_token and self.worker_token != previous['worker_token']:
+                raise JobTerminalStateConflict('This worker attempt no longer owns the job.')
+            if fields is not None and set(fields) & lease_fields:
+                raise JobTerminalStateConflict('Use worker lease services to change ownership or heartbeat.')
+            if previous and fields is None:
+                if self.worker_token != previous['worker_token']:
+                    raise JobTerminalStateConflict('Worker ownership changed; refresh the job.')
+                if self.cancel_requested_at != previous['cancel_requested_at']:
+                    raise JobTerminalStateConflict('Use the cancellation service to change cancellation state.')
+                # Full legacy saves must not roll back an independently renewed
+                # heartbeat, including when native work retained an old instance.
+                fields = [
+                    field.name for field in self._meta.concrete_fields
+                    if not field.primary_key and field.name not in lease_fields | {'cancel_requested_at'}
+                ]
+                kwargs['update_fields'] = fields
+            if fields is not None and 'cancel_requested_at' in fields:
+                raise JobTerminalStateConflict('Use the cancellation service to request cancellation.')
+            writes_status = fields is None or 'status' in fields
+            if (
+                previous and previous['status'] != self.CANCELLED
+                and self.status == self.CANCELLED and writes_status
+            ):
+                raise JobTerminalStateConflict('Cancellation must be acknowledged by the worker.')
+            if (
+                previous and (
+                    previous['status'] == self.CANCELLED
+                    or previous['cancel_requested_at'] is not None
+                )
+                and self.status != self.CANCELLED and writes_status
+            ):
+                raise JobTerminalStateConflict('A cancellation cannot be overwritten.')
+            if (
+                previous and previous['status'] in (self.QUEUED, self.RUNNING)
+                and self.status in (self.QUEUED, self.RUNNING, self.COMPLETED, self.FAILED)
+                and writes_status
+            ):
+                if self.cancel_requested_at is not None:
+                    raise JobTerminalStateConflict('Use the cancellation service to request cancellation.')
+                if fields is None:
+                    fields = [field.name for field in self._meta.concrete_fields if not field.primary_key]
+                values = {
+                    self._meta.get_field(name).attname: getattr(self, self._meta.get_field(name).attname)
+                    for name in fields
+                }
+                changed = type(self).objects.using(kwargs.get('using') or self._state.db).filter(
+                    pk=self.pk, status=previous['status'], cancel_requested_at__isnull=True,
+                ).update(**values)
+                if not changed:
+                    raise JobTerminalStateConflict('Job terminal state changed or cancellation was requested.')
+                return
         super().save(*args, **kwargs)
+
+
+class JobTerminalStateConflict(Exception):
+    """A stale handler cannot publish a terminal state."""
+
+
+class WorkflowStateConflict(Exception):
+    """A workflow write was stale or bypassed a lifecycle transition."""
+
+
+class GuardedWorkflowRecord(models.Model):
+    """CAS metadata writes; lifecycle fields change only through services."""
+
+    revision = models.PositiveBigIntegerField(default=0)
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        if self._state.adding:
+            if self.status != self.INITIAL_STATUS or self.revision != 0:
+                raise WorkflowStateConflict('Create workflow records in their initial state.')
+            if args or kwargs.get('force_update'):
+                raise WorkflowStateConflict('New workflow records must be inserted.')
+            # A fresh instance with an existing primary key must not UPDATE it.
+            kwargs['force_insert'] = True
+            return super().save(*args, **kwargs)
+        if args or kwargs.get('force_insert') or kwargs.get('force_update'):
+            raise WorkflowStateConflict('Use a guarded workflow write.')
+        fields = kwargs.get('update_fields')
+        if fields is not None and not fields:
+            return
+        using = kwargs.get('using') or self._state.db
+        previous = type(self).objects.using(using).filter(pk=self.pk).values(
+            'status', 'revision', *self.PROTECTED_FIELDS,
+        ).first()
+        if (
+            previous is None or previous['revision'] != self.revision
+            or previous['status'] in self.TERMINAL_STATUSES
+            or previous['status'] != self.status
+        ):
+            raise WorkflowStateConflict('Workflow state changed or is terminal.')
+        if fields is None:
+            fields = [
+                field.name for field in self._meta.concrete_fields
+                if not field.primary_key and field.name not in self.PROTECTED_FIELDS
+                and field.name not in ('status', 'revision')
+            ]
+            if any(
+                getattr(self, self._meta.get_field(name).attname) != previous[name]
+                for name in self.PROTECTED_FIELDS
+            ):
+                raise WorkflowStateConflict('Use lifecycle services for protected fields.')
+        elif {self._meta.get_field(name).name for name in fields} & (
+            set(self.PROTECTED_FIELDS) | {'status', 'revision'}
+        ):
+            raise WorkflowStateConflict('Use lifecycle services for protected fields.')
+        values = {
+            self._meta.get_field(name).attname: getattr(self, self._meta.get_field(name).attname)
+            for name in fields
+        }
+        changed = type(self).objects.using(using).filter(
+            pk=self.pk, status=previous['status'], revision=self.revision,
+        ).update(**values, revision=F('revision') + 1)
+        if not changed:
+            raise WorkflowStateConflict('Workflow state changed during the write.')
+        self.revision += 1
+
+
+class VideoRun(GuardedWorkflowRecord):
+    """Durable workflow envelope; snapshot contents require service validation."""
+
+    QUEUED = 'queued'
+    RUNNING = 'running'
+    COMPLETED = 'completed'
+    FAILED = 'failed'
+    CANCELLED = 'cancelled'
+    AWAITING_DECISION = 'awaiting_decision'
+    STATUS_CHOICES = (
+        (QUEUED, 'Queued'), (RUNNING, 'Running'), (COMPLETED, 'Completed'),
+        (FAILED, 'Failed'), (CANCELLED, 'Cancelled'),
+        (AWAITING_DECISION, 'Awaiting your decision'),
+    )
+    INITIAL_STATUS = QUEUED
+    TERMINAL_STATUSES = (COMPLETED, FAILED, CANCELLED)
+    PROTECTED_FIELDS = (
+        'project', 'idempotency_key', 'started_at', 'completed_at', 'request', 'auto_authorized',
+    )
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(VideoProject, on_delete=models.CASCADE, related_name='runs')
+    idempotency_key = models.CharField(max_length=128)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=QUEUED)
+    progress = models.PositiveSmallIntegerField(null=True, blank=True)
+    input_snapshot = models.JSONField(default=list)
+    request = models.JSONField(default=dict)
+    decision = models.JSONField(default=dict)
+    auto_authorized = models.BooleanField(default=False)
+    pairing_snapshot = models.JSONField(default=list)
+    clip_snapshot = models.JSONField(default=list)
+    audio_levels = models.JSONField(default=dict)
+    warnings = models.JSONField(default=list)
+    safe_error = models.CharField(max_length=500, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=('project', 'idempotency_key'), name='video_run_project_idempotency'),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            previous = type(self).objects.filter(pk=self.pk).values('auto_authorized', 'audio_levels').first()
+            fields = kwargs.get('update_fields')
+            if (previous and previous['auto_authorized'] and self.audio_levels != previous['audio_levels']
+                    and (fields is None or 'audio_levels' in fields)):
+                raise WorkflowStateConflict('Create an explicit track revision to change automatic-run audio levels.')
+        return super().save(*args, **kwargs)
+
+
+class VideoRunPhase(GuardedWorkflowRecord):
+    PENDING = 'pending'
+    RUNNING = 'running'
+    COMPLETED = 'completed'
+    FAILED = 'failed'
+    CANCELLED = 'cancelled'
+    AWAITING_DECISION = 'awaiting_decision'
+    STATUS_CHOICES = (
+        (PENDING, 'Pending'), (RUNNING, 'Running'), (COMPLETED, 'Completed'),
+        (FAILED, 'Failed'), (CANCELLED, 'Cancelled'),
+        (AWAITING_DECISION, 'Awaiting your decision'),
+    )
+    INITIAL_STATUS = PENDING
+    TERMINAL_STATUSES = (COMPLETED, FAILED, CANCELLED)
+    PROTECTED_FIELDS = (
+        'run', 'name', 'position', 'started_at', 'completed_at',
+        'checkpoint', 'checkpoint_validated_at',
+    )
+    run = models.ForeignKey(VideoRun, on_delete=models.CASCADE, related_name='phases')
+    name = models.CharField(max_length=80)
+    position = models.PositiveIntegerField()
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=PENDING)
+    progress = models.PositiveSmallIntegerField(null=True, blank=True)
+    checkpoint = models.JSONField(null=True, blank=True)
+    checkpoint_validated_at = models.DateTimeField(null=True, blank=True)
+    warnings = models.JSONField(default=list)
+    safe_error = models.CharField(max_length=500, blank=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('position', 'id')
+        constraints = [
+            models.UniqueConstraint(fields=('run', 'name'), name='video_phase_run_name'),
+            models.UniqueConstraint(fields=('run', 'position'), name='video_phase_run_position'),
+        ]
 
 
 class Transcript(models.Model):

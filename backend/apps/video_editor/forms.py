@@ -1,8 +1,173 @@
 from django import forms
 from django.core.exceptions import ValidationError
+from decimal import Decimal
+from uuid import uuid4
 
 from .models import MediaAsset, VideoClip, VideoPairing, VideoProject
 from .services.render_options import validate_graphics_options
+
+
+class GuidedCreateForm(forms.Form):
+    recordings = forms.MultipleChoiceField(widget=forms.CheckboxSelectMultiple, label='Recordings')
+    target_seconds = forms.IntegerField(
+        min_value=1, max_value=14400, label='Target duration (seconds)',
+        help_text='A flexible aim, not a guaranteed length.',
+    )
+    idempotency_key = forms.UUIDField(widget=forms.HiddenInput, initial=uuid4)
+
+    def __init__(self, *args, available_files=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['recordings'].choices = [
+            (item['name'], f"{item['name']} ({item['size_label']})") for item in available_files
+        ]
+
+    def clean_recordings(self):
+        names = self.cleaned_data['recordings']
+        if len(names) > 48 or len(set(names)) != len(names):
+            raise ValidationError('Select between one and 48 different recordings.')
+        return names
+
+
+class GuidedDecisionForm(forms.Form):
+    revision = forms.IntegerField(min_value=0, max_value=9223372036854775807, widget=forms.HiddenInput)
+
+    def __init__(self, *args, details, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.details = details
+        self.fields['revision'].initial = details['revision']
+        self.rows = []
+        if details['kind'] == 'roles':
+            for role in details['roles']:
+                index = role['selection_index']
+                if role['requires_confirmation']:
+                    name = f'role_{index}'
+                    self.fields[name] = forms.ChoiceField(
+                        label=f"Role for {details['filenames'][index]}",
+                        choices=[('', 'Choose a role')] + [(value, value.title()) for value in details['answer_options']['role_values']],
+                    )
+                    self.rows.append((role, name))
+        elif details['kind'] == 'sources':
+            sources = {item['asset_id']: item for item in details['sources']}
+            cameras = [('', 'No camera')] + [
+                (str(pk), sources[pk]['filename']) for pk in details['answer_options']['facecam_asset_ids']
+            ]
+            order = details['chronology']['proposed_order']
+            for pair in details['pairs']:
+                pk = pair['gameplay_asset_id']
+                position, camera, offset = f'order_{pk}', f'camera_{pk}', f'offset_{pk}'
+                self.fields[position] = forms.IntegerField(
+                    label='Chronological position', min_value=1, max_value=len(order), initial=order.index(pk) + 1,
+                )
+                self.fields[camera] = forms.ChoiceField(
+                    label='Camera', choices=cameras, required=False,
+                    initial=str(pair['facecam_asset_id']) if pair['facecam_asset_id'] is not None else '',
+                )
+                self.fields[offset] = forms.IntegerField(
+                    label='Camera offset (milliseconds)', min_value=details['answer_options']['offset_ms_min'],
+                    max_value=details['answer_options']['offset_ms_max'], initial=pair['offset_ms'],
+                    help_text='Positive means the camera starts later. Use zero with no camera.',
+                )
+                self.rows.append((sources[pk], pair, position, camera, offset))
+
+    def clean(self):
+        cleaned = super().clean()
+        if self.details['kind'] == 'sources':
+            positions = [cleaned.get(row[2]) for row in self.rows]
+            if None not in positions and len(set(positions)) != len(positions):
+                raise ValidationError('Give each gameplay recording a different chronological position.')
+            for _, _, _, camera, offset in self.rows:
+                if camera in cleaned and offset in cleaned and not cleaned[camera] and cleaned[offset] != 0:
+                    self.add_error(offset, 'Use zero when no camera is selected.')
+        return cleaned
+
+    def answer(self):
+        if self.details['kind'] == 'roles':
+            return {
+                self.details['filenames'][role['selection_index']]: (
+                    self.cleaned_data[f"role_{role['selection_index']}"]
+                    if role['requires_confirmation'] else role['proposed_role']
+                ) for role in self.details['roles']
+            }
+        order = sorted(self.rows, key=lambda row: self.cleaned_data[row[2]])
+        return {
+            'order': [row[0]['asset_id'] for row in order],
+            'pairs': [
+                {'gameplay_asset_id': row[0]['asset_id'],
+                 'facecam_asset_id': int(self.cleaned_data[row[3]]) if self.cleaned_data[row[3]] else None,
+                 'offset_ms': self.cleaned_data[row[4]]}
+                for row in self.rows
+            ],
+        }
+
+    def display_rows(self):
+        if self.details['kind'] == 'roles':
+            return [
+                {'filename': self.details['filenames'][role['selection_index']], 'reason': role['reason'],
+                 'field': self[name]} for role, name in self.rows
+            ]
+        return [
+            {'source': source, 'pair': pair, 'position': self[position], 'camera': self[camera],
+             'offset': self[offset]}
+            for source, pair, position, camera, offset in self.rows
+        ]
+
+
+class GuidedTrackForm(forms.Form):
+    revision = forms.IntegerField(min_value=0, max_value=9223372036854775807, widget=forms.HiddenInput)
+    idempotency_key = forms.UUIDField(widget=forms.HiddenInput, initial=uuid4)
+    gameplay_gain = forms.DecimalField(
+        min_value=0, max_value=4, max_digits=7, decimal_places=6, label='Gameplay audio gain',
+        help_text='Linear amplitude, 0 to 4; 1 is unchanged. Not decibels.',
+    )
+    camera_gain = forms.DecimalField(
+        min_value=0, max_value=4, max_digits=7, decimal_places=6, label='Camera audio gain',
+        help_text='Linear amplitude, 0 to 4; 1 is unchanged. Not decibels.',
+    )
+
+    def __init__(self, *args, controls, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.controls = controls
+        self.fields['revision'].initial = controls['revision']
+        self.fields['gameplay_gain'].initial = controls['audio_levels']['gameplay']
+        self.fields['camera_gain'].initial = controls['audio_levels']['camera']
+        for track in controls['tracks']:
+            index = track['clip_index']
+            self.fields[f'include_{index}'] = forms.BooleanField(
+                label='Include this clip', required=False, initial=track['included'],
+            )
+            for key, label in (('start', 'Start'), ('end', 'End')):
+                self.fields[f'{key}_{index}'] = forms.DecimalField(
+                    label=f'{label} (source seconds)', min_value=Decimal(track['trim_min_seconds']),
+                    max_value=Decimal(track['trim_max_seconds']), max_digits=12, decimal_places=3,
+                    initial=track[f'{key}_seconds'],
+                    widget=forms.NumberInput(attrs={'step': '0.001'}),
+                )
+
+    def clean(self):
+        cleaned = super().clean()
+        for track in self.controls['tracks']:
+            index = track['clip_index']
+            start, end = cleaned.get(f'start_{index}'), cleaned.get(f'end_{index}')
+            if start is not None and end is not None and end <= start:
+                self.add_error(f'end_{index}', 'End must be after start.')
+        if not any(cleaned.get(f"include_{track['clip_index']}") for track in self.controls['tracks']):
+            raise ValidationError('Include at least one clip.')
+        return cleaned
+
+    def adjustments(self):
+        return [
+            {'clip_index': track['clip_index'], 'included': self.cleaned_data[f"include_{track['clip_index']}"],
+             'start_seconds': str(self.cleaned_data[f"start_{track['clip_index']}"]),
+             'end_seconds': str(self.cleaned_data[f"end_{track['clip_index']}"])}
+            for track in self.controls['tracks']
+        ]
+
+    def display_rows(self):
+        return [
+            {'track': track, 'included': self[f"include_{track['clip_index']}"],
+             'start': self[f"start_{track['clip_index']}"], 'end': self[f"end_{track['clip_index']}"]}
+            for track in self.controls['tracks']
+        ]
 
 
 class VideoProjectForm(forms.ModelForm):

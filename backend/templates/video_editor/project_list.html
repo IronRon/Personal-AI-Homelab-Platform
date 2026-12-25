@@ -3,10 +3,27 @@
 {% block title %}Video Editor | Personal AI Homelab Platform{% endblock %}
 
 {% block content %}
+  <style>
+    .video-guide-link {
+      display: inline-flex;
+      align-items: center;
+      gap: .45rem;
+      padding: .68rem .9rem;
+      border: 1px solid rgba(125, 227, 238, .42);
+      border-radius: 10px;
+      color: #a8eff5;
+      font-weight: 650;
+    }
+    .video-guide-link:hover { background: rgba(125, 227, 238, .09); }
+    .video-guide-link:focus-visible { outline: 3px solid #ffdc79; outline-offset: 3px; }
+  </style>
   <section class="hero">
     <h1>Video Editor</h1>
-    <p>Create highlight projects, import local recordings, choose the moments you want to keep, and export a finished video. AI-assisted highlight detection will be added in a later milestone.</p>
-    <div class="actions"><a class="button" href="{% url 'video_project_create' %}">New video project</a></div>
+    <p>Create highlight projects, import local recordings, shape clips by hand, and export through queued local jobs. Optional transcription, audio and frame analysis, and AI-assisted draft suggestions can support review; manual editing works without them.</p>
+    <div class="actions">
+      <a class="button" href="{% url 'video_project_create' %}">New video project</a>
+      <a class="video-guide-link" href="{% url 'video_how_it_works' %}">How the Video Editor Works <span aria-hidden="true">→</span></a>
+    </div>
   </section>
 
   {% if projects %}

@@ -8,6 +8,8 @@
     <h1>{{ project.name }}</h1>
     <p>{{ project.description|default:'Highlight editing project' }}</p>
     <div class="video-stats"><span>Target duration: {{ project.target_duration_seconds }} seconds</span><span>{{ project.get_review_mode_display }}</span><span>Created {{ project.created_at|date:'j M Y, H:i' }}</span></div>
+    <p><a class="button" href="{% url 'video_guided_runs' project.pk %}">Create a guided video</a></p>
+    <p>The advanced editor and review controls remain below.</p>
   </section>
 
   {% if form_error_summary %}
@@ -404,7 +406,7 @@
               <strong id="job-title-{{ job.pk }}">{{ job.get_job_type_display }} #{{ job.pk }}</strong>
               {% if job.asset %}<span>{{ job.asset.original_filename }}</span>{% endif %}
               <span>Status: {{ job.get_status_display }}. {{ job.message }}</span>
-              {% if job.status == 'failed' %}<small class="video-error" role="alert">Failure: {{ job.error_message|truncatechars:300 }}</small>{% endif %}
+              {% if job.status == 'failed' %}<small class="video-error" role="alert">Failure: {{ job.display_error_message|truncatechars:300 }}</small>{% endif %}
               {% if job.status == 'completed' and job.job_type == 'render' %}<small><a href="{% url 'video_download_render' project.pk job.pk %}">Download {{ job.output_relative_path|cut:'projects/' }}</a></small>{% endif %}
             </div>
             <div class="video-progress" role="progressbar" aria-label="{{ job.get_job_type_display }} job {{ job.pk }} progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ job.progress }}"><span style="width: {{ job.progress }}%"></span></div>

@@ -1,0 +1,28 @@
+{% extends 'base.html' %}
+{% load static %}
+{% block title %}Guided video | {{ project.name }}{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'video_editor/guided.css' %}">
+<div class="guided">
+  <p><a href="{% url 'video_project_detail' project.pk %}">← Project and advanced editor</a></p>
+  <h1>Create a guided video</h1>
+  <p>Copy gameplay and optional camera recordings into <code>media/video_editor/inbox/</code>, then refresh. Originals remain untouched.</p>
+  <p>This local workflow requires Ollama with a model supporting <strong>completion and vision</strong>, local transcription setup and FFmpeg. Start the separate worker with <code>python manage.py run_video_worker</code>. Viewing this page does not start a model or worker.</p>
+  <p>Creating explicitly authorizes automatic approval and rendering for this run only. It does not publish or upload. Filename roles, chronology, pairing and synchronization are hints, not proof; the worker pauses when it needs your decision.</p>
+  {% include 'video_editor/guided_errors.html' %}
+  <form method="post" id="guided-create" class="video-panel">
+    {% csrf_token %}
+    {{ form.idempotency_key }}
+    <fieldset><legend>Select recordings from the inbox</legend>
+      {% if files %}{{ form.recordings }}{% else %}<p>No supported recordings found. Add files and refresh.</p>{% endif %}
+      {% if form.recordings.errors %}<ul class="video-error" id="{{ form.recordings.auto_id }}_errors">{% for error in form.recordings.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+    </fieldset>
+    {% include 'video_editor/_field.html' with field=form.target_seconds %}
+    <button class="button" type="submit"{% if not files %} disabled{% endif %}>Create and authorize automatic render</button>
+  </form>
+  <section class="video-panel">
+    <h2>Guided runs</h2>
+    <ul>{% for run in runs %}<li><a href="{% url 'video_guided_run' project.pk run.pk %}">Run {{ run.created_at|date:'j M Y, H:i:s' }}</a> — {{ run.get_status_display }}</li>{% empty %}<li>No guided runs yet.</li>{% endfor %}</ul>
+  </section>
+</div>
+{% endblock %}

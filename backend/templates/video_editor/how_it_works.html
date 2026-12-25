@@ -1,0 +1,1070 @@
+{% extends 'base.html' %}
+
+{% block title %}How the Video Editor Works | Personal AI Homelab Platform{% endblock %}
+
+{% block content %}
+<style>
+  .video-guide {
+    --guide-ink: #edf4ff;
+    --guide-muted: #aab8cf;
+    --guide-line: rgba(165, 190, 225, .2);
+    --guide-cyan: #7de3ee;
+    --guide-amber: #ffca83;
+    --guide-lilac: #c8b7ff;
+    color: var(--guide-ink);
+    max-width: 1040px;
+    margin: 0 auto;
+  }
+  .video-guide a { color: #a8eff5; text-decoration: underline; text-underline-offset: .2em; }
+  .video-guide a:hover { color: #fff; }
+  .video-guide :is(a, button, summary):focus-visible { outline: 3px solid #ffdc79; outline-offset: 4px; border-radius: 3px; }
+  .guide-scene:focus { outline: 2px solid #ffdc79; outline-offset: -4px; border-radius: 4px; }
+  .guide-kicker, .guide-scene-number {
+    color: var(--guide-cyan);
+    font: 700 .72rem/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: .16em;
+    text-transform: uppercase;
+  }
+  .guide-intro {
+    position: relative;
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(230px, .85fr);
+    align-items: center;
+    gap: clamp(1.25rem, 5vw, 4rem);
+    min-height: 0;
+    padding: clamp(1.35rem, 3vw, 2.2rem);
+    border: 1px solid rgba(125, 227, 238, .24);
+    border-radius: 24px;
+    background:
+      radial-gradient(ellipse at 82% 16%, rgba(108, 78, 157, .28), transparent 35%),
+      linear-gradient(128deg, #121b2c, #17253a 57%, #172338);
+    box-shadow: 0 24px 70px rgba(0, 0, 0, .2);
+  }
+  .guide-intro::after {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    content: "";
+    background: repeating-linear-gradient(0deg, transparent 0 34px, rgba(184, 209, 241, .035) 35px 36px);
+  }
+  .guide-intro-copy, .guide-intro-art { position: relative; z-index: 1; min-width: 0; }
+  .guide-intro h1 {
+    max-width: 20ch;
+    margin: .65rem 0 1rem;
+    font-size: clamp(2rem, 4vw, 3.2rem);
+    line-height: 1.02;
+    letter-spacing: -.045em;
+  }
+  .guide-intro p { max-width: 57ch; color: #c4d0e1; line-height: 1.7; }
+  .guide-intro .guide-disclaimer { margin: 1rem 0 0; font-size: .86rem; color: #aab8cf; }
+  .guide-intro-art { width: 100%; max-width: 210px; justify-self: center; }
+  .guide-intro-art svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .is-enhanced .guide-intro { display: block; padding: 1.15rem 1.4rem; }
+  .is-enhanced .guide-intro h1 { max-width: none; margin: .35rem 0; font-size: clamp(1.7rem, 3vw, 2.4rem); }
+  .is-enhanced .guide-intro p { margin: .4rem 0; line-height: 1.5; }
+  .is-enhanced .guide-intro-art { display: none; }
+  @keyframes guide-enter { from { opacity: .8; transform: translateX(24px); } to { opacity: 1; transform: none; } }
+  @keyframes guide-clip-arrive {
+    from { opacity: .25; transform: translateY(-30px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes guide-align { from { transform: translateX(24px); opacity: .55; } to { transform: translateX(0); opacity: 1; } }
+  @keyframes guide-transfer { from { transform: translateX(0); opacity: .3; } to { transform: translateX(120px); opacity: 1; } }
+  @keyframes guide-reveal { from { transform: translateX(-16px); opacity: .35; } to { transform: translateX(0); opacity: 1; } }
+  .guide-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .55rem;
+    margin: 1.2rem 0 2.25rem;
+    padding: .8rem 0 1.2rem;
+    border-bottom: 1px solid var(--guide-line);
+  }
+  .guide-nav a {
+    padding: .5rem .72rem;
+    border: 1px solid var(--guide-line);
+    border-radius: 999px;
+    color: #d3deee;
+    font-size: .82rem;
+    text-decoration: none;
+  }
+  .guide-nav a:hover { border-color: var(--guide-cyan); background: rgba(125, 227, 238, .08); }
+  .guide-nav a[aria-current="step"] { color: #071d27; background: #a8eff5; border-color: #a8eff5; }
+  .guide-scenes {
+    border: 1px solid var(--guide-line);
+    border-radius: 20px;
+    background: linear-gradient(125deg, #121d30, #101827 70%);
+    overflow: hidden;
+  }
+  .guide-scene {
+    display: grid;
+    grid-template-columns: minmax(0, .92fr) minmax(0, 1.08fr);
+    gap: clamp(1.25rem, 5vw, 4rem);
+    align-items: center;
+    padding: clamp(1.3rem, 4vw, 3rem);
+    border-bottom: 1px solid var(--guide-line);
+    scroll-margin-top: 6rem;
+  }
+  .guide-scene[hidden] { display: none; }
+  .guide-scene.reverse .guide-scene-copy { order: 2; }
+  .guide-scene.reverse .guide-art { order: 1; }
+  .guide-scene h2 {
+    margin: .55rem 0 .85rem;
+    font-size: clamp(1.55rem, 3vw, 2.35rem);
+    line-height: 1.12;
+    letter-spacing: -.025em;
+  }
+  .guide-scene h3 { margin: 1.15rem 0 .35rem; color: #f3d9b1; font-size: 1rem; }
+  .guide-scene p, .guide-scene li { color: var(--guide-muted); line-height: 1.7; }
+  .guide-scene p { margin: .65rem 0; }
+  .guide-scene strong { color: #eef5ff; }
+  .guide-scene ul { padding-left: 1.15rem; }
+  .guide-scene li + li { margin-top: .42rem; }
+  .guide-scene details { margin-top: 1.25rem; color: var(--guide-muted); }
+  .guide-scene summary { color: #a8eff5; cursor: pointer; font-weight: 650; }
+  .guide-art {
+    position: relative;
+    min-width: 0;
+    min-height: 250px;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    padding: clamp(.85rem, 3vw, 1.5rem);
+    border: 1px solid rgba(165, 190, 225, .19);
+    border-radius: 18px;
+    background:
+      radial-gradient(ellipse at 50% 110%, rgba(53, 117, 146, .16), transparent 65%),
+      linear-gradient(145deg, #111b2b, #101827);
+  }
+  .guide-art::before {
+    position: absolute;
+    inset: 0;
+    content: "";
+    opacity: .46;
+    background-image: radial-gradient(rgba(185, 206, 232, .24) .7px, transparent .7px);
+    background-size: 18px 18px;
+    mask-image: linear-gradient(135deg, transparent, #000 45%, transparent);
+  }
+  .guide-art svg { position: relative; display: block; width: 100%; max-width: 500px; height: auto; }
+  .guide-art-label {
+    position: absolute;
+    left: 1rem;
+    bottom: .8rem;
+    color: #93a6c1;
+    font: 600 .65rem/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+  }
+  .guide-caption {
+    margin: 1.4rem 0 0;
+    padding: .9rem 1rem;
+    border-left: 3px solid var(--guide-amber);
+    background: rgba(255, 202, 131, .07);
+    color: #dfcfb8 !important;
+    font-size: .9rem;
+  }
+  .guide-tag {
+    display: inline-block;
+    margin: .2rem .25rem .2rem 0;
+    padding: .34rem .55rem;
+    border: 1px solid rgba(125, 227, 238, .3);
+    border-radius: 6px;
+    color: #c9f5f6;
+    background: rgba(53, 140, 153, .1);
+    font: 600 .75rem/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .guide-art .stroke-cyan { stroke: #78dce7; }
+  .guide-art .stroke-amber { stroke: #f4c27e; }
+  .guide-art .stroke-lilac { stroke: #b7a5ed; }
+  .guide-art .fill-cyan { fill: #78dce7; }
+  .guide-art .fill-amber { fill: #f4c27e; }
+  .guide-art .fill-lilac { fill: #b7a5ed; }
+  .guide-art .fill-soft { fill: #26364c; }
+  .guide-art .line-muted { stroke: #60738e; }
+  .guide-art .svg-label { fill: #c7d4e5; font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .guide-split {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: .8rem;
+    margin-top: 1rem;
+  }
+  .guide-split > div { min-width: 0; padding: .9rem; border-radius: 10px; }
+  .guide-split .manual { border: 1px solid rgba(125, 227, 238, .26); background: rgba(28, 102, 117, .12); }
+  .guide-split .explicit { border: 1px solid rgba(255, 202, 131, .28); background: rgba(135, 85, 32, .12); }
+  .guide-split strong { display: block; margin-bottom: .35rem; }
+  .guide-split span { color: var(--guide-muted); font-size: .88rem; line-height: 1.55; }
+  .guide-controls { display: none; }
+  .is-enhanced .guide-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .8rem;
+    margin-top: 1rem;
+  }
+  .guide-controls button {
+    padding: .7rem 1rem;
+    border: 1px solid #7de3ee;
+    border-radius: 9px;
+    background: #183541;
+    color: #e8fbff;
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .guide-controls button:disabled { opacity: .55; cursor: default; }
+  .guide-chapter { color: #d3deee; font-size: .9rem; line-height: 1.5; text-align: center; }
+  .guide-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 2rem 0 .5rem;
+  }
+  .guide-footer p { max-width: 58ch; color: var(--guide-muted); line-height: 1.6; }
+  .guide-footer .guide-cta {
+    display: inline-block;
+    padding: .78rem 1rem;
+    border: 1px solid rgba(125, 227, 238, .42);
+    border-radius: 9px;
+    background: rgba(125, 227, 238, .1);
+    text-decoration: none;
+  }
+  @media (max-width: 700px) {
+    .guide-intro { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+    .guide-intro-art { width: min(78%, 250px); }
+    .guide-scene { grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+    .guide-scene.reverse .guide-scene-copy, .guide-scene.reverse .guide-art { order: initial; }
+    .guide-art { min-height: 205px; }
+  }
+  @media (max-width: 380px) {
+    .guide-intro { padding: 1.2rem; }
+    .guide-nav { gap: .4rem; }
+    .guide-nav a { padding: .45rem .55rem; font-size: .76rem; }
+    .guide-split { grid-template-columns: minmax(0, 1fr); }
+    .guide-art { padding: .7rem; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto !important; }
+    .video-guide, .video-guide *, .video-guide *::before, .video-guide *::after {
+      animation: none !important;
+      transition: none !important;
+      scroll-behavior: auto !important;
+    }
+  }
+  /* Page-local stacking: the sticky shared navbar stays above the clipped map. */
+  .topbar { z-index: 10; }
+  .content:has(.video-guide) { width: min(1600px, calc(100% - 2rem)); padding-top: 1rem; }
+  .video-guide { max-width: none; min-width: 0; }
+  .video-guide.is-enhanced { display: flex; flex-direction: column; }
+  .is-enhanced .guide-intro { margin-top: 1rem; }
+  .inside-edit { display: none; }
+  .is-enhanced .inside-edit {
+    display: flex; flex-direction: column; min-width: 0;
+    order: -1; border: 1px solid var(--guide-line); border-radius: 22px;
+    background: radial-gradient(ellipse at 30% 30%, #233853, #0b1322 70%);
+    overflow: clip; isolation: isolate;
+  }
+  .map-heading { padding: 1.2rem 1.4rem 0; }
+  .map-heading h2 { margin: .3rem 0; font-size: clamp(1.6rem, 3vw, 2.5rem); letter-spacing: -.04em; }
+  .map-heading p { color: var(--guide-muted); margin: .4rem 0; }
+  .map-viewport {
+    height: clamp(300px, 52svh, 660px); min-width: 0; flex: none;
+    touch-action: pan-y pinch-zoom; overflow: hidden; isolation: isolate;
+    background: radial-gradient(ellipse at center, #1d3148, transparent 70%);
+  }
+  .map-viewport:focus-visible { outline: 3px solid #ffdc79; outline-offset: -5px; }
+  .pipeline-map { display: block; width: 100%; height: 100%; }
+  .pipeline-map text { fill: #e0ecff; font: 18px ui-monospace, monospace; }
+  .pipeline-map .small { fill: #aebed5; font-size: 14px; }
+  .pipeline-map .node { fill: #17273c; stroke: #7de3ee; stroke-width: 2; }
+  .pipeline-map .future { fill: #242238; stroke: #c8b7ff; stroke-dasharray: 6 6; }
+  .pipeline-map .connection { fill: none; stroke: #7de3ee; stroke-width: 3; }
+  .pipeline-map .film { fill: #203950; stroke: #7de3ee; }
+  .pipeline-map .cam { stroke: #c8b7ff; fill: #302e49; }
+  .pipeline-map .accent { stroke: #ffca83; fill: none; stroke-width: 3; }
+  .is-enhanced [data-stage="1"] .record-strip { animation: strip-open .85s .8s ease-out both; transform-origin: 130px 320px; }
+  .is-enhanced [data-stage="2"] .align-track { animation: track-align .8s .8s ease-out both; }
+  .is-enhanced [data-stage="2"] .draw-link,
+  .is-enhanced [data-stage="3"] .branch { animation: connection-draw 1s .8s ease-out both; }
+  .is-enhanced [data-stage="3"] .evidence { animation: evidence-open .7s 1.1s ease-out both; }
+  .is-enhanced [data-stage="3"] .evidence:nth-of-type(2) { animation-delay: 1.4s; }
+  .is-enhanced [data-stage="3"] .evidence:nth-of-type(3) { animation-delay: 1.7s; }
+  .pipeline-map :is(.evidence, .prepared-chunk, .model-core, .validated-card, .edit-clip, .queue-sheet, .assembly, .output-file, .future-concept) {
+    transform-box: fill-box; transform-origin: center;
+  }
+  .is-enhanced [data-stage="4"] .prepared-chunk { animation: guide-reveal .6s .8s ease-out both; }
+  .is-enhanced [data-stage="4"] .model-core { animation: evidence-open .7s 1.2s ease-out both; }
+  .is-enhanced [data-stage="4"] .validated-card { animation: guide-clip-arrive .6s 1.8s ease-out both; }
+  .is-enhanced [data-stage="5"] .edit-clip { animation: guide-clip-arrive .65s 1s ease-out both; }
+  .is-enhanced [data-stage="5"] .edit-clip.second { animation-delay: 1.3s; }
+  .is-enhanced [data-stage="5"] .edit-clip.third { animation-delay: 1.6s; }
+  .is-enhanced [data-stage="6"] .queue-sheet { animation: guide-reveal .65s .8s ease-out both; }
+  .is-enhanced [data-stage="6"] .assembly { animation: evidence-open .8s 1.5s ease-out both; }
+  .is-enhanced [data-stage="7"] .output-file { animation: output-unfold .9s .8s ease-out both; }
+  .is-enhanced [data-stage="7"] .future-concept { animation: guide-reveal .7s 2s ease-out both; }
+  @keyframes output-unfold { from { opacity: .2; transform: translateY(28px) scale(.8); } to { opacity: 1; transform: none; } }
+  @keyframes strip-open { from { transform: scaleX(.25); opacity: .3; } to { transform: scaleX(1); opacity: 1; } }
+  @keyframes track-align { from { transform: translateX(45px); } to { transform: translateX(0); } }
+  @keyframes connection-draw { from { stroke-dasharray: 1000; stroke-dashoffset: 1000; } to { stroke-dasharray: 1000; stroke-dashoffset: 0; } }
+  @keyframes evidence-open { from { transform: scale(.7); opacity: .2; } to { transform: scale(1); opacity: 1; } }
+  .map-copy { padding: 0 1.4rem 1rem; }
+  .map-copy h3 { margin: .3rem 0; font-size: 1.3rem; }
+  .map-copy p { color: #bccce2; line-height: 1.5; margin: .5rem 0; }
+  #map-help { font-size: .85rem; }
+  .map-copy summary { color: var(--guide-cyan); cursor: pointer; }
+  .map-copy, .map-heading, .map-stops, .guide-controls { min-width: 0; overflow-wrap: anywhere; }
+  .map-copy details p { max-width: 90ch; }
+  .map-stops { display: flex; flex-wrap: wrap; gap: .4rem; padding: .8rem 1.4rem; }
+  .map-stops button, .inside-edit .guide-controls button {
+    border: 1px solid #67829f; background: #15283d; color: #e5f3ff; border-radius: 8px;
+    padding: .6rem .8rem; font: inherit; cursor: pointer;
+  }
+  .map-stops button[aria-current="step"] { background: #a8eff5; color: #071d27; border-color: #a8eff5; }
+  .inside-edit .guide-controls { margin: 0; padding: .7rem 1.4rem 1rem; }
+  .map-note, .sound-status { color: #b6c8df; font-size: .8rem; }
+  .map-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; padding: 0 1.4rem .8rem; }
+  .sound-toggle {
+    border: 1px solid #67829f; background: #15283d; color: #e5f3ff;
+    border-radius: 8px; padding: .6rem .8rem; font: inherit; cursor: pointer;
+  }
+  .sound-toggle[aria-pressed="true"] { border-color: #ffca83; }
+  .topbar :is(.brand, .nav-links) { min-width: 0; overflow-wrap: anywhere; }
+  @media (max-width: 700px) {
+    .topbar .nav { flex-wrap: wrap; gap: .6rem; padding-block: .8rem; }
+    .topbar .nav-links { flex-wrap: wrap; gap: .6rem 1rem; }
+    .map-viewport { height: clamp(280px, 48svh, 500px); }
+    .map-heading, .map-copy { padding-inline: 1rem; }
+    .map-stops, .inside-edit .guide-controls, .map-toolbar { padding-inline: 1rem; }
+    .guide-chapter { order: 3; width: 100%; text-align: left; }
+  }
+</style>
+
+<div class="video-guide">
+  <header class="guide-intro">
+    <div class="guide-intro-copy">
+      <span class="guide-kicker">A local edit, from source to export</span>
+      <h1>How the Video Editor Works</h1>
+      <p>Seven chapters, from your recordings to a local export. You direct the edit; analysis and AI are optional.</p>
+      <p class="guide-disclaimer">The artwork on this page is an explanatory diagram, not a live preview, timeline, job status, or progress display.</p>
+    </div>
+    <div class="guide-intro-art" aria-hidden="true">
+      <svg viewBox="0 0 300 230" role="img" focusable="false">
+        <defs>
+          <linearGradient id="reel-glow" x1="0" x2="1" y1="0" y2="1">
+            <stop offset="0" stop-color="#83e6eb" stop-opacity=".85"/>
+            <stop offset="1" stop-color="#c5a5ff" stop-opacity=".35"/>
+          </linearGradient>
+        </defs>
+        <path d="M22 182H276" stroke="#7186a1" stroke-opacity=".5" stroke-dasharray="3 7"/>
+        <rect x="20" y="160" width="70" height="32" rx="5" fill="#23344a" stroke="#61758e"/>
+        <rect x="111" y="160" width="70" height="32" rx="5" fill="#27344b" stroke="#61758e"/>
+        <rect x="202" y="160" width="70" height="32" rx="5" fill="#27344b" stroke="#61758e"/>
+        <path d="M32 170h12l8-6 10 14 9-9h9" fill="none" stroke="#8ce5e9" stroke-width="2"/>
+        <path d="M123 177h8l8-13 9 15 8-8h14" fill="none" stroke="#f4c27e" stroke-width="2"/>
+        <path d="M214 174h8l8-8 9 12 8-7h14" fill="none" stroke="#baa7f1" stroke-width="2"/>
+        <circle cx="150" cy="104" r="67" fill="#101a2a" stroke="url(#reel-glow)" stroke-width="2"/>
+        <circle cx="150" cy="104" r="51" fill="none" stroke="#52647d" stroke-dasharray="2 7"/>
+        <g class="guide-orbit" fill="none" stroke="#a8eff5" stroke-width="2">
+          <ellipse cx="150" cy="104" rx="82" ry="31" transform="rotate(-27 150 104)" stroke-opacity=".7"/>
+          <circle cx="226" cy="67" r="4" fill="#ffca83" stroke="none"/>
+        </g>
+        <circle cx="150" cy="104" r="25" fill="#263951" stroke="#9bdde3"/>
+        <circle cx="150" cy="104" r="8" fill="#101a2a" stroke="#f4c27e"/>
+        <path d="M150 80v14m0 20v14m-24-24h14m20 0h14" stroke="#90a5c0"/>
+        <rect class="guide-signal" x="106" y="43" width="4" height="12" rx="2" fill="#88e3e9"/>
+        <rect class="guide-signal" x="116" y="35" width="4" height="20" rx="2" fill="#f3c27f"/>
+        <rect class="guide-signal" x="126" y="28" width="4" height="27" rx="2" fill="#bba8f1"/>
+      </svg>
+    </div>
+  </header>
+
+  <section class="inside-edit" aria-labelledby="inside-edit-title" data-stage="0">
+    <div class="map-heading">
+      <span class="guide-kicker">Seven scenes · one local workflow</span>
+      <h2 id="inside-edit-title">Inside the Edit</h2>
+      <p class="map-note">Illustrated explanation only · no live data, status or progress.</p>
+    </div>
+    <div class="map-viewport" tabindex="0" role="region" aria-label="Pipeline exploration" aria-describedby="map-help">
+      <svg class="pipeline-map" id="pipeline-camera" viewBox="0 0 2900 600" aria-hidden="true" focusable="false">
+        <defs>
+          <pattern id="film-holes" width="24" height="18" patternUnits="userSpaceOnUse">
+            <rect x="5" y="4" width="12" height="8" rx="2" fill="#091522"/>
+          </pattern>
+          <g id="game-illustration">
+            <rect width="170" height="95" rx="8" fill="#17374a" stroke="#7de3ee"/>
+            <path d="M0 74 35 42 60 67 101 25 170 78V95H0" fill="#31596a"/>
+            <path d="m88 58 12-22 12 22-12-5Z" fill="#ffca83"/>
+            <path d="M14 15h42m-42 7h26M142 15h14" stroke="#7de3ee" stroke-width="3"/>
+            <circle cx="134" cy="34" r="9" fill="#c8b7ff"/>
+          </g>
+        </defs>
+        <path class="connection draw-link" d="M330 295H460M730 295H845"/>
+        <path class="connection" d="M1190 295H1300M1510 295H1660M1870 295H2020M2230 295H2440"/>
+        <g data-scene="1">
+          <text x="80" y="115">01 RECORDINGS</text>
+          <use href="#game-illustration" x="80" y="145"/>
+          <g class="cam">
+            <rect x="267" y="150" width="65" height="85" rx="8"/>
+            <circle cx="300" cy="174" r="12"/><path d="M278 216c0-30 44-30 44 0" fill="none"/>
+          </g>
+          <text class="small" x="80" y="263">Gameplay + optional camera</text>
+          <g class="record-strip">
+            <rect class="film" x="80" y="290" width="250" height="80" rx="6"/>
+            <rect x="80" y="290" width="250" height="18" fill="url(#film-holes)"/>
+            <rect x="80" y="352" width="250" height="18" fill="url(#film-holes)"/>
+            <use href="#game-illustration" transform="translate(94 311) scale(.4)"/>
+            <use href="#game-illustration" transform="translate(172 311) scale(.4)"/>
+            <use href="#game-illustration" transform="translate(250 311) scale(.4)"/>
+            <rect class="cam" x="110" y="392" width="220" height="38" rx="5"/>
+            <rect x="110" y="392" width="220" height="9" fill="url(#film-holes)"/>
+            <g fill="none" stroke="#c8b7ff">
+              <circle cx="145" cy="409" r="5"/><path d="M136 423c0-12 18-12 18 0"/>
+              <circle cx="220" cy="409" r="5"/><path d="M211 423c0-12 18-12 18 0"/>
+              <circle cx="295" cy="409" r="5"/><path d="M286 423c0-12 18-12 18 0"/>
+            </g>
+          </g>
+          <text class="small" x="80" y="465">Copy in · originals untouched</text>
+        </g>
+        <g data-scene="2">
+          <text x="460" y="115">02 PAIRING</text>
+          <rect class="node" x="460" y="170" width="270" height="245" rx="18"/>
+          <text class="small" x="480" y="210">Gameplay · source time</text>
+          <rect class="film" x="480" y="230" width="230" height="35" rx="4"/>
+          <path d="M490 248h20l12-12 14 23 15-18 12 7h134" fill="none" stroke="#7de3ee" stroke-width="2"/>
+          <g class="align-track">
+            <rect class="cam" x="510" y="300" width="200" height="35" rx="4"/>
+            <path d="M520 318h18l12-12 14 23 15-18 12 7h104" fill="none" stroke="#c8b7ff" stroke-width="2"/>
+          </g>
+          <path class="accent" d="M510 222V351" stroke-dasharray="4 5"/>
+          <text x="480" y="383" fill="#ffca83">CHECK SYNC ↔</text>
+          <text class="small" x="460" y="465">Metadata hint ≠ verified sync</text>
+        </g>
+        <g data-scene="3">
+          <text x="845" y="115">03 ANALYSIS · OPTIONAL</text>
+          <rect class="node" x="845" y="250" width="105" height="90" rx="14"/>
+          <text class="small" x="857" y="287">Separate</text><text class="small" x="857" y="309">jobs</text>
+          <path class="connection branch" d="M950 295H980V190H1010M980 295H1010M980 295V400H1010"/>
+          <g class="evidence">
+            <rect class="node" x="1010" y="145" width="180" height="90" rx="10"/>
+            <text class="small" x="1025" y="169">Speech transcript</text>
+            <path d="M1025 185h130m-130 14h95m-95 14h118" stroke="#c8b7ff" stroke-width="3"/>
+          </g>
+          <g class="evidence">
+            <rect class="node" x="1010" y="255" width="180" height="85" rx="10"/>
+            <text class="small" x="1025" y="279">Waveform peaks</text>
+            <path d="M1025 308h15l6-10 6 21 8-30 9 36 7-17h12l7-16 7 30 7-14h48" fill="none" stroke="#ffca83" stroke-width="2"/>
+          </g>
+          <g class="evidence">
+            <rect class="node" x="1010" y="360" width="180" height="90" rx="10"/>
+            <text class="small" x="1025" y="382">Source frames</text>
+            <use href="#game-illustration" transform="translate(1025 394) scale(.4)"/>
+            <use href="#game-illustration" transform="translate(1105 394) scale(.4)"/>
+          </g>
+          <text class="small" x="845" y="490">Prepared evidence · source timestamps</text>
+        </g>
+        <g data-scene="4">
+          <text x="1250" y="115">04 LOCAL AI · OPTIONAL</text>
+          <rect class="node" x="1250" y="145" width="310" height="295" rx="18"/>
+          <g class="prepared-chunk">
+            <rect class="cam" x="1270" y="167" width="100" height="98" rx="8"/>
+            <text class="small" x="1280" y="189">CHUNK</text>
+            <path d="M1280 205h75m-75 13h55m-55 13h64" stroke="#c8b7ff" stroke-width="3"/>
+            <rect x="1280" y="243" width="24" height="12" fill="#ffca83"/>
+            <path class="accent" d="M1380 216h25m-8-7 8 7-8 7"/>
+          </g>
+          <g class="model-core">
+            <rect class="cam" x="1420" y="180" width="110" height="85" rx="12"/>
+            <path d="M1440 198h70v30h-70Zm12-7v7m15-7v7m15-7v7m15-7v7m-45 30v9m15-9v9m15-9v9m15-9v9" fill="none" stroke="#c8b7ff" stroke-width="2"/>
+            <text class="small" x="1434" y="254">Ollama</text>
+          </g>
+          <path class="accent" d="M1475 275v25h-110"/>
+          <g class="validated-card">
+            <rect class="film" x="1270" y="320" width="270" height="92" rx="8"/>
+            <path d="m1285 342 9 10 18-21" class="accent"/>
+            <text class="small" x="1325" y="347">VALIDATE RANGES</text>
+            <path d="M1287 372h90m-90 16h130" stroke="#7de3ee" stroke-width="3"/>
+            <text class="small" x="1435" y="390">Review</text>
+          </g>
+          <text class="small" x="1250" y="475">Bounded evidence · not raw footage</text>
+          <text class="small" x="1250" y="497">Vision: selected frames + capability check</text>
+        </g>
+        <g data-scene="5">
+          <text x="1620" y="115">05 YOUR EDIT</text>
+          <rect class="node" x="1620" y="160" width="310" height="280" rx="18"/>
+          <text class="small" x="1640" y="190">REVIEW FIRST · SOURCE RANGES</text>
+          <use href="#game-illustration" transform="translate(1640 205) scale(.72)"/>
+          <path d="M1780 217h125m-125 16h100m-100 16h112" stroke="#c8b7ff" stroke-width="3"/>
+          <path d="m1790 275 8 8 18-19" class="accent"/>
+          <text class="small" x="1640" y="306">Choose · trim · order</text>
+          <rect x="1636" y="325" width="278" height="65" rx="7" fill="#0b1626" stroke="#60738e"/>
+          <g class="edit-clip"><rect class="film" x="1645" y="336" width="78" height="42" rx="4"/><text class="small" x="1656" y="363">01</text></g>
+          <g class="edit-clip second"><rect class="cam" x="1730" y="336" width="90" height="42" rx="4"/><text class="small" x="1741" y="363">02</text></g>
+          <g class="edit-clip third"><rect x="1827" y="336" width="78" height="42" rx="4" fill="#59432e" stroke="#ffca83"/><text class="small" x="1838" y="363">03</text></g>
+          <text class="small" x="1640" y="419">Diagram only · not playable</text>
+          <text class="small" x="1620" y="475">Manual works without a model</text>
+          <text class="small" x="1620" y="497">Auto-approve only per explicit request</text>
+        </g>
+        <g data-scene="6">
+          <text x="1980" y="115">06 QUEUE → WORKER</text>
+          <g class="queue-sheet">
+            <rect class="cam" x="1980" y="155" width="126" height="165" rx="8"/>
+            <rect class="film" x="1990" y="166" width="126" height="165" rx="8"/>
+            <rect class="node" x="2000" y="177" width="126" height="165" rx="8"/>
+            <text class="small" x="2012" y="205">SNAPSHOT</text>
+            <path d="M2013 225h98m-98 17h75m-75 17h87" stroke="#7de3ee" stroke-width="3"/>
+            <text class="small" x="2012" y="295">Queued</text>
+            <text class="small" x="2012" y="319">≠ running</text>
+          </g>
+          <path class="accent" d="M2136 255h28m-8-7 8 7-8 7"/>
+          <g class="assembly">
+            <rect class="node" x="2175" y="155" width="136" height="255" rx="14"/>
+            <path d="M2192 180h102m-102 18h102m-102 18h102" stroke="#60738e" stroke-width="4"/>
+            <circle cx="2243" cy="275" r="36" fill="#302e49" stroke="#c8b7ff" stroke-width="2"/>
+            <path d="m2225 275 15 15 25-32" class="accent"/>
+            <text class="small" x="2191" y="344">FFmpeg</text>
+            <text class="small" x="2191" y="368">assembles</text>
+            <text class="small" x="2191" y="390">the edit</text>
+          </g>
+          <text class="small" x="1980" y="451">Separate polling process must be running</text>
+          <text class="small" x="1980" y="475">Status after refresh · not live progress</text>
+        </g>
+        <g data-scene="7">
+          <text x="2410" y="115">07 LOCAL OUTPUT</text>
+          <g class="output-file">
+            <path d="M2450 145h180l50 50v140h-230Z" fill="#17273c" stroke="#7de3ee" stroke-width="2"/>
+            <path d="M2630 145v50h50" fill="#31596a" stroke="#7de3ee" stroke-width="2"/>
+            <use href="#game-illustration" transform="translate(2470 205) scale(1.1)"/>
+            <rect class="cam" x="2608" y="260" width="37" height="42" rx="5"/>
+            <circle cx="2626" cy="272" r="6" fill="none" stroke="#c8b7ff"/>
+            <path d="M2615 295c0-17 22-17 22 0" fill="none" stroke="#c8b7ff"/>
+            <text x="2468" y="326">MP4 · DOWNLOAD</text>
+          </g>
+          <text class="small" x="2410" y="366">Local file · never publish / upload</text>
+          <g class="future-concept">
+            <rect class="future" x="2400" y="389" width="360" height="116" rx="12" stroke-dasharray="6 6"/>
+            <text class="small" x="2414" y="413">FUTURE CONCEPT · NOT IMPLEMENTED</text>
+            <path d="M2420 443h65m16 0h65m16 0h65" stroke="#c8b7ff" stroke-width="2" stroke-dasharray="4 4"/>
+            <text class="small" x="2414" y="475">Less-input analysis → edit → video</text>
+            <text class="small" x="2414" y="494">Not today’s autonomous workflow</text>
+          </g>
+        </g>
+      </svg>
+    </div>
+    <div class="map-copy">
+      <h3 class="map-title">The whole pipeline</h3>
+      <p class="map-sentence">Recordings → pairing → analysis → optional local AI → edit → worker → MP4.</p>
+      <details><summary>Inside this step</summary><p class="map-detail">This is an explanatory map, not live project activity.</p></details>
+      <p id="map-help">Use Next, the step buttons, or Left / Right while the map is focused; swipe horizontally on the map. Vertical scrolling and pinch zoom remain available.</p>
+    </div>
+    <nav class="map-stops" aria-label="Pipeline steps">
+      <button type="button" data-stop="0" aria-controls="pipeline-camera">Overview</button>
+      <button type="button" data-stop="1" aria-controls="pipeline-camera">Recordings</button>
+      <button type="button" data-stop="2" aria-controls="pipeline-camera">Pairing</button>
+      <button type="button" data-stop="3" aria-controls="pipeline-camera">Analysis</button>
+      <button type="button" data-stop="4" aria-controls="pipeline-camera">Local AI</button>
+      <button type="button" data-stop="5" aria-controls="pipeline-camera">Your edit</button>
+      <button type="button" data-stop="6" aria-controls="pipeline-camera">Worker</button>
+      <button type="button" data-stop="7" aria-controls="pipeline-camera">MP4 &amp; future</button>
+    </nav>
+    <div class="guide-controls" role="group" aria-label="Map navigation">
+      <button type="button" class="guide-back" aria-controls="pipeline-camera">← Previous</button>
+      <span class="guide-chapter" aria-live="polite" aria-atomic="true"></span>
+      <button type="button" class="guide-next" aria-controls="pipeline-camera">Next →</button>
+    </div>
+    <div class="map-toolbar">
+      <button type="button" class="sound-toggle" aria-pressed="false" aria-describedby="sound-status">Enable optional sounds</button>
+      <span id="sound-status" class="sound-status" role="status">Sound off · optional transition cues only.</span>
+    </div>
+  </section>
+
+  <nav class="guide-nav" aria-label="How the Video Editor Works">
+    <a href="#big-picture">01 Overview</a>
+    <a href="#import-sync">02 Import &amp; sync</a>
+    <a href="#optional-analysis">03 Local analysis</a>
+    <a href="#ai-evidence">04 AI suggestions</a>
+    <a href="#review">05 Review</a>
+    <a href="#render">06 Export</a>
+    <a href="#boundaries">07 Boundaries</a>
+  </nav>
+
+  <div class="guide-scenes" id="guide-scenes">
+    <section class="guide-scene" id="big-picture" data-chapter="Overview" tabindex="-1" aria-labelledby="scene-one-title">
+      <div class="guide-scene-copy">
+        <span class="guide-scene-number">Scene 01 / The big picture</span>
+        <h2 id="scene-one-title">You direct the edit. The tools do bounded jobs.</h2>
+        <p>Long gameplay and optional facecam become a shorter highlight. You choose the moments; manual editing works without AI.</p>
+        <details><summary>More detail: how the pieces fit together</summary>
+          <p>Transcription, audio cues, frame extraction, and model-generated suggestions are <strong>optional</strong>. They provide material to review; they do not decide what belongs in your edit.</p>
+          <p class="guide-caption"><strong>Source files → optional evidence → reviewed edit → queued render.</strong> The moving artwork is decorative, never a report of project activity.</p>
+        </details>
+      </div>
+      <div class="guide-art" aria-hidden="true">
+        <svg viewBox="0 0 500 245" role="img" focusable="false">
+          <path d="M77 122H422" stroke="#60738e" stroke-width="2" stroke-dasharray="5 7"/>
+          <circle cx="91" cy="122" r="48" fill="#17243a" stroke="#78dce7" stroke-width="2"/>
+          <rect x="65" y="104" width="52" height="36" rx="6" fill="#26364c" stroke="#78dce7"/>
+          <path d="M75 132l11-12 9 8 8-10 8 14" fill="none" stroke="#f4c27e" stroke-width="2"/>
+          <rect x="101" y="107" width="12" height="12" rx="2" fill="#443858" stroke="#b7a5ed"/>
+          <circle cx="107" cy="111" r="2" fill="#b7a5ed"/>
+          <path d="M103 117c0-4 8-4 8 0" fill="none" stroke="#b7a5ed"/>
+          <rect x="207" y="82" width="91" height="80" rx="9" fill="#1e2b40" stroke="#b7a5ed" stroke-width="2"/>
+          <path d="M224 104h57M224 120h43M224 136h49" stroke="#8091ac" stroke-width="3" stroke-linecap="round"/>
+          <path d="M218 53h69" stroke="#f4c27e" stroke-width="2"/>
+          <circle cx="380" cy="122" r="48" fill="#17243a" stroke="#f4c27e" stroke-width="2"/>
+          <rect x="355" y="104" width="50" height="36" rx="6" fill="#26364c" stroke="#f4c27e"/>
+          <path d="M366 114h28M366 122h20M366 130h25" stroke="#d4dfef" stroke-width="2"/>
+          <path d="M139 122h53m106 0h34" stroke="#78dce7" stroke-width="2"/>
+          <path d="m184 116 8 6-8 6m142-6 8 6-8 6" fill="none" stroke="#78dce7" stroke-width="2"/>
+          <circle class="guide-transfer" cx="140" cy="122" r="4" fill="#f4c27e"/>
+          <text x="43" y="198" class="svg-label">GAMEPLAY + CAM</text>
+          <text x="214" y="198" class="svg-label">YOUR EDIT</text>
+          <text x="337" y="198" class="svg-label">HIGHLIGHT MP4</text>
+        </svg>
+        <span class="guide-art-label">A workflow map · not a live interface</span>
+      </div>
+    </section>
+
+    <section class="guide-scene reverse" id="import-sync" data-chapter="Import &amp; sync" tabindex="-1" aria-labelledby="scene-two-title">
+      <div class="guide-scene-copy">
+        <span class="guide-scene-number">Scene 02 / Import &amp; sync</span>
+        <h2 id="scene-two-title">Copy recordings in. Match cameras with care.</h2>
+        <p>Import copies gameplay and optional facecam; inbox originals are left untouched. Pair and sync them yourself: suggested matches and offsets are hints to verify.</p>
+        <details><summary>More detail: pairing and source time</summary>
+          <p>Pairing and offset suggestions come from recording metadata, not a synchronization measurement. You can change the match or leave facecam unpaired. A positive facecam offset means the facecam starts later.</p>
+          <p>Clip start and end values refer to <strong>source time in the gameplay recording</strong>. Cuts, transitions, and optional intro/outro graphics can change where material lands in edited output.</p>
+        </details>
+      </div>
+      <div class="guide-art" aria-hidden="true">
+        <svg viewBox="0 0 500 245" role="img" focusable="false">
+          <text x="24" y="31" class="svg-label">GAMEPLAY + FACECAM · SOURCE TIME</text>
+          <rect x="24" y="45" width="110" height="62" rx="6" fill="#1e2b40" stroke="#78dce7"/>
+          <path d="M36 94l22-22 16 12 17-21 29 31" fill="none" stroke="#78dce7" stroke-width="2"/>
+          <circle cx="105" cy="61" r="5" fill="#f4c27e"/>
+          <rect x="24" y="121" width="110" height="62" rx="6" fill="#1e2b40" stroke="#b7a5ed"/>
+          <circle cx="79" cy="143" r="11" fill="none" stroke="#b7a5ed" stroke-width="2"/>
+          <path d="M58 171c3-17 39-17 42 0" fill="none" stroke="#b7a5ed" stroke-width="2"/>
+          <text x="155" y="62" class="svg-label">GAMEPLAY</text>
+          <rect x="155" y="71" width="304" height="29" rx="5" fill="#1e2b40" stroke="#52647d"/>
+          <path d="M167 86h18l9-9 12 17 12-14 10 8h20m9-3h20l9-9 12 17 10-13 11 8h24m9 0h18l9-10 12 16 10-12 11 8h20" fill="none" stroke="#78dce7" stroke-width="2"/>
+          <text x="155" y="137" class="svg-label">FACECAM · VERIFY OFFSET</text>
+          <g class="guide-sync">
+            <rect x="180" y="146" width="279" height="29" rx="5" fill="#1e2b40" stroke="#52647d"/>
+            <path d="M192 161h26l9-7 11 14 11-12 12 7h30m8-4h18l9-7 9 15 12-12 9 7h34" fill="none" stroke="#b7a5ed" stroke-width="2"/>
+          </g>
+          <path d="M180 104v81" stroke="#f4c27e" stroke-width="2" stroke-dasharray="4 4"/>
+          <text x="24" y="215" class="svg-label">SUGGESTED SYNC IS A HINT, NOT PROOF</text>
+        </svg>
+        <span class="guide-art-label">Illustrative timing diagram · not a playable timeline</span>
+      </div>
+    </section>
+
+    <section class="guide-scene" id="optional-analysis" data-chapter="Local analysis" tabindex="-1" aria-labelledby="scene-three-title">
+      <div class="guide-scene-copy">
+        <span class="guide-scene-number">Scene 03 / Optional local analysis</span>
+        <h2 id="scene-three-title">Ask for analysis when you want it.</h2>
+        <p>Nothing is analyzed automatically. Request transcription, audio cues, or frames separately; a running worker processes each queued job.</p>
+        <details><summary>More detail: what each analysis provides</summary>
+          <ul>
+            <li>Whisper can transcribe a recording locally into source-timed text.</li>
+            <li>Audio analysis marks approximate loud or quiet cues, not automatic highlights.</li>
+            <li>Frame extraction samples still images for review or an explicitly selected vision draft.</li>
+          </ul>
+          <p>The Video Editor worker is a separate polling process. Job status appears after refreshing the project page, not as a live feed.</p>
+        </details>
+      </div>
+      <div class="guide-art" aria-hidden="true">
+        <svg viewBox="0 0 500 245" role="img" focusable="false">
+          <rect x="23" y="87" width="110" height="72" rx="11" fill="#1d2b40" stroke="#78dce7" stroke-width="2"/>
+          <path d="M43 111h17l8-11 10 25 9-18 10 11h20" fill="none" stroke="#78dce7" stroke-width="2"/>
+          <text x="42" y="145" class="svg-label">SOURCE FILE</text>
+          <path d="M142 123h48m-8-7 8 7-8 7" fill="none" stroke="#60738e" stroke-width="2"/>
+          <rect class="guide-transfer" x="146" y="115" width="13" height="16" rx="2" fill="#f4c27e"/>
+          <rect x="198" y="59" width="115" height="126" rx="12" fill="#202c43" stroke="#f4c27e" stroke-width="2"/>
+          <circle cx="255" cy="98" r="22" fill="#132033" stroke="#f4c27e"/>
+          <path d="M247 91v14m8-20v26m8-20v14" stroke="#f4c27e" stroke-width="3" stroke-linecap="round"/>
+          <text x="219" y="143" class="svg-label">POLLING</text>
+          <text x="212" y="159" class="svg-label">WORKER</text>
+          <path d="M322 123h34m-8-7 8 7-8 7" fill="none" stroke="#60738e" stroke-width="2"/>
+          <g class="guide-reveal">
+          <rect x="366" y="36" width="105" height="45" rx="7" fill="#1d2b40" stroke="#b7a5ed"/>
+          <rect x="366" y="98" width="105" height="45" rx="7" fill="#1d2b40" stroke="#78dce7"/>
+          <rect x="366" y="160" width="105" height="45" rx="7" fill="#1d2b40" stroke="#f4c27e"/>
+          <text x="381" y="64" class="svg-label">TRANSCRIPT</text>
+          <text x="384" y="126" class="svg-label">AUDIO CUES</text>
+          <text x="379" y="188" class="svg-label">SOURCE FRAMES</text>
+          </g>
+          <circle cx="183" cy="123" r="3" fill="#f4c27e"/>
+        </svg>
+        <span class="guide-art-label">A requested job path · not a live status display</span>
+      </div>
+    </section>
+
+    <section class="guide-scene reverse" id="ai-evidence" data-chapter="AI suggestions" tabindex="-1" aria-labelledby="scene-four-title">
+      <div class="guide-scene-copy">
+        <span class="guide-scene-number">Scene 04 / Optional AI evidence</span>
+        <h2 id="scene-four-title">A local model receives prepared evidence, not raw video.</h2>
+        <p>Optional AI drafting sends bounded transcript and audio-cue chunks to local Ollama. Raw video and audio recordings are not sent to the model.</p>
+        <details><summary>More detail: vision and validation</summary>
+          <p>Vision is a separate opt-in: extract frames first, and the worker sends bounded managed JPEG frames only if the selected model is confirmed vision-capable. Without selected vision and prepared frames, there are no model images.</p>
+          <p>Suggestions are validated against source duration, timestamp, and output limits. Valid structure does not guarantee good editorial choices; review every suggestion.</p>
+        </details>
+        <div role="group" aria-label="Examples of prepared evidence" class="guide-tags">
+          <span class="guide-tag">source transcript</span>
+          <span class="guide-tag">audio cues</span>
+          <span class="guide-tag">optional selected frames</span>
+          <span class="guide-tag">bounded chunks</span>
+        </div>
+      </div>
+      <div class="guide-art" aria-hidden="true">
+        <svg viewBox="0 0 500 245" role="img" focusable="false">
+          <rect x="25" y="42" width="188" height="158" rx="10" fill="#172439" stroke="#60738e"/>
+          <text x="43" y="66" class="svg-label">PREPARED EVIDENCE</text>
+          <rect x="43" y="80" width="151" height="25" rx="4" fill="#26364c"/>
+          <path d="M53 92h79m9 0h22" stroke="#b7a5ed" stroke-width="3" stroke-linecap="round"/>
+          <rect x="43" y="115" width="151" height="25" rx="4" fill="#26364c"/>
+          <path d="M53 127h18m8 0h55m9 0h28" stroke="#78dce7" stroke-width="3" stroke-linecap="round"/>
+          <rect x="43" y="150" width="45" height="32" rx="4" fill="#26364c" stroke="#f4c27e"/>
+          <path d="M50 174l10-11 8 7 8-8 7 12" fill="none" stroke="#f4c27e" stroke-width="1.5"/>
+          <path d="M224 119h50m-9-7 9 7-9 7" fill="none" stroke="#78dce7" stroke-width="2"/>
+          <rect class="guide-transfer" x="225" y="110" width="13" height="17" rx="2" fill="#78dce7"/>
+          <rect x="286" y="62" width="183" height="116" rx="16" fill="#202c43" stroke="#b7a5ed" stroke-width="2"/>
+          <circle cx="375" cy="104" r="21" fill="#111a2a" stroke="#b7a5ed"/>
+          <path d="M365 104h20m-10-10v20" stroke="#b7a5ed" stroke-width="2"/>
+          <text x="320" y="145" class="svg-label">LOCAL MODEL</text>
+          <g class="guide-reveal">
+            <path d="M308 194h139" stroke="#f4c27e" stroke-width="2"/>
+            <text x="317" y="215" class="svg-label">VALIDATE · THEN REVIEW</text>
+          </g>
+          <path d="M213 90v66m5-66v66" stroke="#f4c27e" stroke-width="2" stroke-dasharray="4 5"/>
+          <text x="217" y="77" class="svg-label">CHUNK</text>
+        </svg>
+        <span class="guide-art-label">Prepared data route · raw recordings stay local</span>
+      </div>
+    </section>
+
+    <section class="guide-scene" id="review" data-chapter="Review" tabindex="-1" aria-labelledby="scene-five-title">
+      <div class="guide-scene-copy">
+        <span class="guide-scene-number">Scene 05 / Review &amp; approval</span>
+        <h2 id="scene-five-title">Review is the default. Auto-approval is an explicit choice.</h2>
+        <p>Review is the default. Choose, edit, and order moments yourself—or explicitly opt in to auto-approval for one request.</p>
+        <div class="guide-split">
+          <div class="manual"><strong>Manual review · default</strong><span>Inspect suggestions, select edits, then explicitly queue an export when ready.</span></div>
+          <div class="explicit"><strong>Auto-approve · per request</strong><span>Only an explicit request option asks the worker to add valid suggestions and queue a render. It is not the default.</span></div>
+        </div>
+        <details><summary>More detail: approval boundaries</summary>
+          <p>In manual review, generating suggestions does not add clips or queue a render. It is not the default to auto-approve: a project’s review-mode setting alone does not enable it. An explicit per-request choice adds valid suggestions and queues a render only if validation and preflight pass; an empty draft queues none.</p>
+        </details>
+      </div>
+      <div class="guide-art" aria-hidden="true">
+        <svg viewBox="0 0 500 245" role="img" focusable="false">
+          <text x="29" y="30" class="svg-label">SUGGESTED MOMENTS · REVIEW FIRST</text>
+          <rect x="28" y="42" width="130" height="42" rx="6" fill="#1d2b40" stroke="#78dce7"/>
+          <rect x="185" y="42" width="130" height="42" rx="6" fill="#1d2b40" stroke="#f4c27e"/>
+          <rect x="342" y="42" width="130" height="42" rx="6" fill="#1d2b40" stroke="#b7a5ed"/>
+          <path d="M40 69l12-12 10 8 9-11 13 15m-44 4h67" fill="none" stroke="#78dce7" stroke-width="2"/>
+          <path d="M197 69l12-9 10 6 10-12 12 15m-44 4h67" fill="none" stroke="#f4c27e" stroke-width="2"/>
+          <path d="M354 69l12-10 10 6 11-11 11 15m-44 4h67" fill="none" stroke="#b7a5ed" stroke-width="2"/>
+          <path d="M93 89v24m157-24v24m157-24v24" fill="none" stroke="#60738e" stroke-width="2" stroke-dasharray="3 5"/>
+          <text x="28" y="131" class="svg-label">ILLUSTRATIVE TIMELINE · NOT PLAYABLE</text>
+          <rect x="28" y="142" width="444" height="55" rx="8" fill="#101b2c" stroke="#60738e" stroke-dasharray="5 4"/>
+          <path d="M42 188h416" stroke="#52647d" stroke-width="1"/>
+          <g>
+            <g class="guide-clip-arrival">
+              <rect x="42" y="151" width="120" height="29" rx="4" fill="#205161" stroke="#78dce7"/>
+              <path d="M52 171l12-11 10 7 11-10 12 14" fill="none" stroke="#a8eff5" stroke-width="2"/>
+            </g>
+            <g class="guide-clip-arrival">
+              <rect x="169" y="151" width="127" height="29" rx="4" fill="#59432e" stroke="#f4c27e"/>
+              <path d="M179 171l12-10 10 6 10-10 12 14" fill="none" stroke="#ffdcaa" stroke-width="2"/>
+            </g>
+            <g class="guide-clip-arrival">
+              <rect x="303" y="151" width="151" height="29" rx="4" fill="#443858" stroke="#b7a5ed"/>
+              <path d="M313 171l12-10 10 7 10-11 12 14" fill="none" stroke="#d7ccff" stroke-width="2"/>
+            </g>
+          </g>
+          <text x="29" y="218" class="svg-label">EXAMPLE ONLY · NO LIVE EDITING</text>
+        </svg>
+        <span class="guide-art-label">Illustrative timeline · non-playable, not an editing control</span>
+      </div>
+    </section>
+
+    <section class="guide-scene reverse" id="render" data-chapter="Export" tabindex="-1" aria-labelledby="scene-six-title">
+      <div class="guide-scene-copy">
+        <span class="guide-scene-number">Scene 06 / Queue &amp; export</span>
+        <h2 id="scene-six-title">The render is queued work—not an instant preview.</h2>
+        <p>Queue your edit. A running Video Editor worker processes the queue; FFmpeg assembles the output.</p>
+        <details><summary>More detail: worker, status and effects</summary>
+          <p>The job captures the chosen edit and render options; without a running worker it waits. Status appears on project-page refresh. There is no live progress feed, in-page video player, or interactive timeline preview.</p>
+          <p>Effects and fixed intro/outro graphics are optional. A requested unavailable option fails explicitly rather than pretending it rendered.</p>
+        </details>
+      </div>
+      <div class="guide-art" aria-hidden="true">
+        <svg viewBox="0 0 500 245" role="img" focusable="false">
+          <rect x="22" y="83" width="117" height="78" rx="10" fill="#1d2b40" stroke="#78dce7" stroke-width="2"/>
+          <path d="M41 103h78m-78 13h63m-63 13h69" stroke="#90a2ba" stroke-width="3" stroke-linecap="round"/>
+          <text x="47" y="151" class="svg-label">EDIT SNAPSHOT</text>
+          <path d="M149 122h39m-8-7 8 7-8 7" fill="none" stroke="#60738e" stroke-width="2"/>
+          <rect class="guide-transfer" x="151" y="114" width="13" height="16" rx="2" fill="#f4c27e"/>
+          <rect x="197" y="58" width="116" height="129" rx="12" fill="#202c43" stroke="#f4c27e" stroke-width="2"/>
+          <path d="M224 93h62m-62 17h48m-48 17h58" stroke="#f4c27e" stroke-width="3" stroke-linecap="round"/>
+          <circle cx="255" cy="158" r="13" fill="#111a2a" stroke="#b7a5ed" stroke-width="2"/>
+          <path d="m251 151 11 7-11 7z" fill="#b7a5ed"/>
+          <text x="223" y="205" class="svg-label">FFMPEG</text>
+          <path d="M324 122h39m-8-7 8 7-8 7" fill="none" stroke="#60738e" stroke-width="2"/>
+          <g class="guide-reveal-later">
+          <rect x="372" y="72" width="104" height="100" rx="9" fill="#17283a" stroke="#78dce7" stroke-width="2"/>
+          <rect x="383" y="84" width="82" height="55" rx="4" fill="#26364c"/>
+          <path d="m389 128 19-22 16 13 12-17 23 26" fill="none" stroke="#78dce7" stroke-width="2"/>
+          <text x="395" y="158" class="svg-label">LOCAL MP4</text>
+          </g>
+          <path d="M28 202h444" stroke="#52647d" stroke-dasharray="3 6"/>
+          <text x="48" y="222" class="svg-label">QUEUE</text>
+          <text x="219" y="222" class="svg-label">WORKER</text>
+          <text x="393" y="222" class="svg-label">OUTPUT</text>
+        </svg>
+        <span class="guide-art-label">Illustrative export diagram · not a player or progress indicator</span>
+      </div>
+    </section>
+
+    <section class="guide-scene" id="boundaries" data-chapter="Boundaries" tabindex="-1" aria-labelledby="scene-seven-title">
+      <div class="guide-scene-copy">
+        <span class="guide-scene-number">Scene 07 / Current boundaries</span>
+        <h2 id="scene-seven-title">Know what exists—and what remains future work.</h2>
+        <p><strong>Future automation is not implemented.</strong> Today, you control the edit; the product does not publish or upload your edit.</p>
+        <details><summary>More detail: current limits</summary>
+          <p>There is no autonomous editing agent, automatic analysis pipeline, automatic publishing, live player, or timeline playback/reordering surface. These diagrams do not act on recordings.</p>
+          <p>Optional effects and graphics are bounded render choices, not a general-purpose composition editor. Real model quality and optional renderer output depend on local setup and have not been verified by this guide.</p>
+        </details>
+      </div>
+      <div class="guide-art" aria-hidden="true">
+        <svg viewBox="0 0 500 245" role="img" focusable="false">
+          <rect x="18" y="20" width="464" height="196" rx="14" fill="#201e30" stroke="#b7a5ed" stroke-dasharray="6 5" stroke-width="2"/>
+          <text x="37" y="46" class="svg-label">FUTURE CONCEPT · NOT IMPLEMENTED</text>
+          <rect x="36" y="68" width="112" height="95" rx="8" fill="#17263a" stroke="#78dce7" stroke-dasharray="5 4"/>
+          <rect x="48" y="80" width="88" height="51" rx="3" fill="#26364c" stroke="#60738e"/>
+          <path d="M53 124l18-20 14 12 14-18 25 26" fill="none" stroke="#78dce7" stroke-width="2"/>
+          <circle cx="111" cy="94" r="4" fill="#f4c27e"/>
+          <path d="M52 140h8m7 0h8m7 0h8m7 0h8m7 0h8m7 0h8" stroke="#60738e" stroke-width="3"/>
+          <text x="59" y="155" class="svg-label">FOOTAGE</text>
+          <path d="M153 115h30m-7-6 7 6-7 6" fill="none" stroke="#b7a5ed" stroke-width="2" stroke-dasharray="4 3"/>
+          <g class="guide-reveal">
+          <rect x="188" y="68" width="124" height="95" rx="8" fill="#282640" stroke="#b7a5ed" stroke-dasharray="5 4"/>
+          <path d="M204 89h91m-91 14h68m-68 14h80" stroke="#b7a5ed" stroke-width="3" stroke-linecap="round" stroke-dasharray="3 5"/>
+          <rect x="204" y="128" width="28" height="13" rx="2" fill="#44636d"/>
+          <rect x="236" y="128" width="24" height="13" rx="2" fill="#725943"/>
+          <rect x="264" y="128" width="31" height="13" rx="2" fill="#65587e"/>
+          </g>
+          <path d="M317 115h30m-7-6 7 6-7 6" fill="none" stroke="#b7a5ed" stroke-width="2" stroke-dasharray="4 3"/>
+          <g class="guide-reveal-later">
+          <rect x="352" y="68" width="112" height="95" rx="8" fill="#172d37" stroke="#f4c27e" stroke-dasharray="5 4"/>
+          <rect x="364" y="80" width="88" height="51" rx="3" fill="#26364c" stroke="#60738e"/>
+          <path d="M369 124l18-17 13 9 14-19 31 27" fill="none" stroke="#f4c27e" stroke-width="2"/>
+          <path d="M366 140h84" stroke="#78dce7" stroke-width="2" stroke-dasharray="4 4"/>
+          <text x="369" y="155" class="svg-label">FINISHED VIDEO</text>
+          </g>
+          <text x="211" y="185" class="svg-label">LESS-INPUT</text>
+          <text x="199" y="200" class="svg-label">ANALYSIS / EDIT</text>
+        </svg>
+        <span class="guide-art-label">Future-only concept · not implemented</span>
+      </div>
+    </section>
+  </div>
+
+  <footer class="guide-footer">
+    <p>Ready to make an edit? Start with a project and local recordings. You can use manual editing without enabling transcription, analysis, or AI.</p>
+    <a class="guide-cta" href="{% url 'video_project_list' %}">Back to Video Editor projects <span aria-hidden="true">→</span></a>
+  </footer>
+</div>
+<script>
+  (() => {
+    const guide = document.querySelector('.video-guide');
+    let ready = false;
+    try {
+      const map = guide.querySelector('.inside-edit');
+      const viewport = guide.querySelector('.map-viewport');
+      const svg = guide.querySelector('.pipeline-map');
+      const stops = Array.from(guide.querySelectorAll('[data-stop]'));
+      const back = guide.querySelector('.guide-back');
+      const next = guide.querySelector('.guide-next');
+      const chapter = guide.querySelector('.guide-chapter');
+      const title = guide.querySelector('.map-title');
+      const sentence = guide.querySelector('.map-sentence');
+      const detail = guide.querySelector('.map-detail');
+      const soundButton = guide.querySelector('.sound-toggle');
+      const soundStatus = guide.querySelector('.sound-status');
+      const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+      const steps = [
+        ['The whole pipeline', 'Recordings → pairing → analysis → optional local AI → edit → worker → MP4.', 'Illustrations are synthetic, not a report of jobs or an editing timeline. The complete technical guide remains below.'],
+        ['Start with your recordings', 'Gameplay and optional camera expand into recording strips, ready to copy into a project.', 'Imports copy recordings into managed project storage; inbox originals remain untouched. No media is loaded by this guide.'],
+        ['Pair, align, then check sync', 'Align the optional camera against gameplay source time and check the suggested match yourself.', 'Metadata pairing is a hint, not verified synchronization. Positive offset means the facecam starts later; you can correct the match, offset, or use no camera.'],
+        ['Branch into prepared evidence', 'Optional analysis produces separate speech transcripts, waveform peaks and source frames.', 'Transcription, audio analysis and frame extraction are separately queued worker jobs, not one automatic pass. Cues and frames use approximate source timestamps, not edited-output time; peaks are not editorial decisions.'],
+        ['Prepared evidence, validated suggestions', 'Optional local AI receives bounded prepared evidence, never raw video or audio recordings.', 'Transcript and audio-cue chunks support suggestions validated against source duration, timestamp and output limits, not guaranteed editorial quality. Vision images require explicitly selected, pre-extracted managed frames and a capability-checked model. Manual editing needs no model.'],
+        ['Review, choose, then order', 'Review suggestions and choose source ranges and clip order yourself.', 'Manual review is the default and manual editing works without a model. Explicit auto-approval for this one request may add valid suggestions and queue a render if preflight passes; an empty draft queues none. Clip ranges are gameplay source times, not edited-output time. This map is not a playable timeline.'],
+        ['A snapshot waits for the worker', 'A running separate polling worker processes the queued edit snapshot and FFmpeg assembles the output.', 'Without a running worker the job waits. Analysis, drafting and rendering are distinct jobs, not an autonomous agent. This guide has no real or simulated job progress; actual status appears after project-page refresh. Optional fixed renderer graphics depend on local setup and their actual output remains unverified. Gameplay audio is used, or silence if absent; facecam audio is not mixed.'],
+        ['Your MP4, not an upload', 'Download a local MP4; the dashed less-input automation concept is future work, not implemented.', 'The product never publishes or uploads. Source-timed SRT is not retimed to the edited MP4. No live player or interactive timeline is implemented. After this illustration the camera returns to overview once; with reduced motion, select the Overview button to return immediately.']
+      ];
+      if (!map || !viewport || !svg || stops.length !== steps.length || !back || !next || !chapter || !title || !sentence || !detail || !soundButton || !soundStatus) throw Error('Incomplete map');
+      let active = 0;
+      let frame = 0;
+      let returnTimer;
+      let audio;
+      let soundOn = false;
+      const voices = new Set();
+      function stopSounds() {
+        voices.forEach(voice => { try { voice.stop(); } catch (_) { /* Already ended. */ } });
+        voices.clear();
+      }
+      function soundState(enabled, message) {
+        soundOn = enabled;
+        soundButton.setAttribute('aria-pressed', String(enabled));
+        soundButton.textContent = enabled ? 'Mute optional sounds' : 'Enable optional sounds';
+        soundStatus.textContent = message;
+        if (!enabled) stopSounds();
+      }
+      function transitionSounds() {
+        if (!soundOn || !audio || audio.state !== 'running') return;
+        try {
+          // Original, quiet synthesized whoosh / pop / tick; no assets or requests.
+          const beats = motion.matches ? [[0, 660, 440, .045]] :
+            [[0, 140, 420, .18], [.95, 340, 170, .1], [1.65, 660, 440, .045]];
+          beats.forEach(([delay, from, to, duration]) => {
+            const voice = audio.createOscillator();
+            const gain = audio.createGain();
+            const start = audio.currentTime + delay;
+            voice.type = 'sine';
+            voice.frequency.setValueAtTime(from, start);
+            voice.frequency.exponentialRampToValueAtTime(to, start + duration);
+            gain.gain.setValueAtTime(.0001, start);
+            gain.gain.exponentialRampToValueAtTime(.025, start + .015);
+            gain.gain.exponentialRampToValueAtTime(.0001, start + duration);
+            voice.connect(gain); gain.connect(audio.destination);
+            voices.add(voice);
+            voice.onended = () => { voices.delete(voice); voice.disconnect(); gain.disconnect(); };
+            voice.start(start); voice.stop(start + duration + .02);
+          });
+        } catch (_) {
+          soundState(false, 'Sound unavailable · navigation still works.');
+        }
+      }
+      soundButton.addEventListener('click', async () => {
+        if (!ready) return;
+        if (soundOn) { soundState(false, 'Sound off · optional transition cues only.'); return; }
+        soundButton.disabled = true;
+        soundStatus.textContent = 'Enabling sound…';
+        try {
+          // AudioContext is created ONLY in this deliberate sound-control gesture.
+          const AudioContext = window.AudioContext || window.webkitAudioContext;
+          if (!AudioContext) throw Error('Audio unavailable');
+          if (!audio) {
+            audio = new AudioContext();
+            audio.addEventListener('statechange', () => {
+              if (soundOn && audio.state !== 'running') soundState(false, 'Sound paused or blocked · select Enable to retry.');
+            });
+          }
+          await audio.resume();
+          if (audio.state !== 'running') throw Error('Audio blocked');
+          soundState(true, 'Sound on · quiet transition cues; select Mute to turn off.');
+          transitionSounds();
+        } catch (_) {
+          soundState(false, 'Sound unavailable or blocked · navigation still works.');
+        } finally {
+          soundButton.disabled = false;
+        }
+      });
+      let camera = [0, 0, 2900, 600];
+      const centers = [0, 205, 595, 1020, 1405, 1775, 2145, 2580];
+      function paint(values) {
+        camera = values;
+        svg.setAttribute('viewBox', values.join(' '));
+      }
+      function focusCamera(index) {
+        window.cancelAnimationFrame(frame);
+        const width = viewport.clientWidth < 600 ? 440 : 680;
+        const target = index === 0 ? [0, 0, 2900, 600] : [centers[index] - width / 2, 60, width, 480];
+        if (motion.matches) { paint(target); return; }
+        const start = camera.slice();
+        let began;
+        function animate(time) {
+          if (began === undefined) began = time;
+          const fraction = Math.min((time - began) / 850, 1);
+          const ease = 1 - Math.pow(1 - fraction, 3);
+          paint(start.map((value, i) => value + (target[i] - value) * ease));
+          if (fraction < 1) frame = window.requestAnimationFrame(animate);
+        }
+        frame = window.requestAnimationFrame(animate);
+      }
+      function show(index) {
+        if (!ready || index < 0 || index >= steps.length) return;
+        window.clearTimeout(returnTimer);
+        stopSounds();
+        const changed = index !== active;
+        active = index;
+        map.dataset.stage = String(index);
+        title.textContent = steps[index][0];
+        sentence.textContent = steps[index][1];
+        detail.textContent = steps[index][2];
+        stops.forEach((stop, i) => {
+          if (i === index) stop.setAttribute('aria-current', 'step');
+          else stop.removeAttribute('aria-current');
+        });
+        back.disabled = index === 0;
+        next.disabled = index === steps.length - 1;
+        chapter.textContent = `${index === 0 ? 'Overview' : `Step ${index} of 7`}: ${steps[index][0]}`;
+        focusCamera(index);
+        if (changed) transitionSounds();
+        if (index === 7 && !motion.matches) {
+          returnTimer = window.setTimeout(() => {
+            if (ready && active === 7 && !document.hidden) show(0);
+          }, 6200);
+        }
+      }
+      back.addEventListener('click', () => show(active - 1));
+      next.addEventListener('click', () => show(active + 1));
+      stops.forEach((stop, index) => stop.addEventListener('click', () => show(index)));
+      viewport.addEventListener('keydown', event => {
+        if (!ready || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        show(event.key === 'Home' ? 0 : event.key === 'End' ? 7 : active + (event.key === 'ArrowRight' ? 1 : -1));
+      });
+      let touch;
+      viewport.addEventListener('touchstart', event => {
+        touch = event.touches.length === 1 ? [event.touches[0].clientX, event.touches[0].clientY] : null;
+      }, {passive: true});
+      viewport.addEventListener('touchmove', event => {
+        if (event.touches.length !== 1) touch = null;
+      }, {passive: true});
+      viewport.addEventListener('touchend', event => {
+        if (!touch || !event.changedTouches.length) return;
+        const dx = event.changedTouches[0].clientX - touch[0];
+        const dy = event.changedTouches[0].clientY - touch[1];
+        touch = null;
+        if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.5) show(active + (dx < 0 ? 1 : -1));
+      }, {passive: true});
+      viewport.addEventListener('touchcancel', () => { touch = null; }, {passive: true});
+      window.addEventListener('resize', () => { if (ready) focusCamera(active); });
+      const updateMotion = () => {
+        window.clearTimeout(returnTimer);
+        stopSounds();
+        if (ready) focusCamera(active);
+      };
+      if (motion.addEventListener) motion.addEventListener('change', updateMotion);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          window.clearTimeout(returnTimer);
+          stopSounds();
+        }
+      });
+      guide.classList.add('is-enhanced');
+      ready = true;
+      show(0);
+    } catch (_) {
+      // Enhancement is optional: never hide or intercept the original guide.
+      ready = false;
+      if (guide) guide.classList.remove('is-enhanced');
+    }
+  })();
+</script>
+{% endblock %}

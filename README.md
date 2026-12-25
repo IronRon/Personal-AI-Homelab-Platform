@@ -113,7 +113,7 @@ The wider design document includes a provisional target structure for future app
 
 ## Current status
 
-The Django control plane contains Core, Food, Assistant and a Video Editor. Video supports copied local recordings, per-gameplay facecam pairing, editable and reorderable timestamp clips, queued FFmpeg rendering with optional effects/transitions, transcription, frames and audio cues. Optional Ollama drafting supports review or explicit per-request auto-approval. A separate synthetic demo needs no model. Two additional, optional local graphics adapters render a fixed Remotion intro and HyperFrames outro; they require separate Node/browser setup and are not needed for FFmpeg-only editing. The latest supplied full Video/Assistant suite reported 182 passed, 0 skipped; Django checks and in-memory migration-drift validation passed. These results do not verify live footage, actual renderer output, Windows behavior, or a real Ollama/Qwen model. Video forms include tested error-feedback markup, while job status is shown on refresh rather than live-updated; manual keyboard, screen-reader and narrow-browser checks remain unverified. Timeline playback remains deferred. See the [Video design](docs/modules/video-editor-design.md) and [graphics setup](graphics/README.md) for boundaries and verification status. Accounting, receipt imports, inventory, and other personal modules remain future work.
+The Django control plane contains Core, Food, Assistant and a Video Editor. Video supports copied local recordings, per-gameplay facecam pairing, editable and reorderable timestamp clips, queued FFmpeg rendering with optional effects/transitions, transcription, frames and audio cues. Optional Ollama drafting supports review or explicit per-request auto-approval; guided Create performs bounded local analysis and renders only after explicit per-run authorization. A separate synthetic demo needs no model. Two additional, optional local graphics adapters render a fixed Remotion intro and HyperFrames outro; they require separate Node/browser setup and are not needed for FFmpeg-only editing. The latest supplied results report 304 Video tests passed, 56 focused renderer tests passed, and a passing Django system check; an earlier 2026-12-16 Video/Assistant run reported 182 passed, 0 skipped. These results do not verify live footage, actual renderer output, Windows behavior, or a real Ollama/Qwen model. The guided run page polls a bounded, project-scoped status endpoint while queued/running; the legacy editor job list updates on refresh. Server-side status tests do not verify actual browser interaction; manual keyboard, screen-reader and narrow-browser checks remain unverified. Timeline playback remains deferred. See the [Video design](docs/modules/video-editor-design.md) and [graphics setup](graphics/README.md) for boundaries and verification status. Accounting, receipt imports, inventory, and other personal modules remain future work.
 
 ## Food MVP Showcase
 
@@ -160,9 +160,15 @@ python -m pip install -r requirements.txt
 
 ### Video Editor: Windows setup and manual check
 
-These are instructions for a **future target-PC check**, not a claim that Windows, a real model or recordings were verified. Use a fresh Windows virtual environment, not one copied from another OS. From the repository root, install the normal Python requirements above. Copy `.env.example` to a new root `.env`, set a private `DJANGO_SECRET_KEY`, and configure `OLLAMA_BASE_URL=http://localhost:11434`, `OLLAMA_MODEL=qwen3.5:4b` (or an installed model) and, if needed, `OLLAMA_TIMEOUT_SECONDS`. Do not copy secrets indiscriminately.
+Video now has two distinct entry points: the existing manual/review-first editor and **Create a guided video**, which runs a bounded, local analysis/draft/render pipeline. This section is a **future target-PC checklist**, not a claim that Windows, real footage, Whisper, Ollama/Qwen, or a full Create run were verified. Use a fresh Windows virtual environment, not one copied from another OS. A response from a server already bound to port 8000 is not workflow verification; check the process, database, storage, worker and model you intend to use.
 
-`qwen3.5:4b` is the project's configured default/example, not evidence that the model is installed, available or verified on the target PC. Confirm the selected model's actual capabilities below. Real Qwen/Ollama, Windows end-to-end, keyboard-only, screen-reader, narrow-browser and live-footage checks remain pending.
+The guided Create action explicitly authorizes automatic approval and rendering for that run only; it does not publish or upload. Viewing the form does not start AI. After import and source decisions, the worker checks the configured local Ollama model for both `completion` and `vision` before analysis and drafting. If source roles, chronology or camera pairing are uncertain, the run pauses for your decision rather than guessing. See the [Video design](docs/modules/video-editor-design.md) for phase, sampling, recovery, storage and validation boundaries.
+
+Implementation agents supplied a final result of 304 Video tests passed after a test-fixture fix, 56 focused renderer tests passed, and a passing Django system check. These code-level results are not Windows/model/real-footage/browser or renderer-output verification and were not rerun for this documentation change.
+
+From the repository root, install the normal Python requirements above. Copy `.env.example` to a new root `.env`, set a private `DJANGO_SECRET_KEY`, and configure `OLLAMA_BASE_URL=http://localhost:11434`, `OLLAMA_MODEL=qwen3.5:4b` (or an installed model), and, if needed, `OLLAMA_TIMEOUT_SECONDS`. Do not copy secrets indiscriminately. The configured model name is an example/default, not proof it is installed or vision-capable.
+
+`qwen3.5:4b` is the project's configured default/example, not evidence that the model is installed, available or verified on the target PC. Confirm the selected model's actual capabilities below. Guided Create requires both `completion` and `vision`; the separate review-first editor's text-only draft needs `completion`, and its optional frame-assisted draft also needs `vision`. Real Qwen/Ollama, Windows end-to-end, keyboard-only, screen-reader, narrow-browser and live-footage checks remain pending.
 
 Install an FFmpeg build with H.264/AAC encoding and put both executables on `PATH`, or set `FFMPEG_PATH` and `FFPROBE_PATH` in `.env`. Verify:
 
@@ -171,7 +177,7 @@ ffmpeg -version
 ffprobe -version
 ```
 
-For optional transcription, install and explicitly cache a model once; this download requires network access. The worker subsequently uses cached models only, on CPU:
+Guided Create runs with audio-bearing sources, and optional transcription in the review-first editor, need faster-whisper and a locally cached model. A source with no audio stream skips transcription. Install and explicitly cache a model once; downloading it requires network access. The worker uses cached models only, on CPU:
 
 ```powershell
 python -m pip install -r requirements-transcription.txt
@@ -189,7 +195,7 @@ $body = @{ model = $model } | ConvertTo-Json
 Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:11434/api/show' -ContentType 'application/json' -Body $body | Select-Object -ExpandProperty capabilities
 ```
 
-Confirm `completion` for text drafting and both `completion` and `vision` for frame-assisted drafting. Missing, unknown or incompatible capabilities fail closed; an installed name does not prove either capability. Video drafting requires loopback HTTP and does not follow redirects or proxies.
+For guided Create, confirm that the selected model reports both `completion` and `vision`. The manual editor's text-only draft requires `completion`; frame-assisted drafting requires both. Missing, unknown or incompatible capabilities fail closed; an installed name does not prove either capability. Video drafting requires loopback HTTP and does not follow redirects or proxies.
 
 #### Optional Remotion / HyperFrames graphics setup
 
@@ -214,18 +220,28 @@ cd ../..
 
 Install the two projects separately. The worker invokes each verified JavaScript CLI entry point from its own `node_modules`, not `npx` or Windows `.cmd` shims. It accepts only the fixed `remotion.pulse` **intro** and `hyperframes.arcade` **outro**, each 1–3 whole seconds. A missing Node executable, package, matching CLI metadata, or explicitly configured browser fails that requested render; there is no silent fallback to another graphic. The adapter constructs a restricted subprocess environment with required platform/locale variables, PATH entries for the package and Node plus system PATH, temporary home/config/cache/temp directories, the explicit browser, and renderer controls. It does not forward arbitrary parent variables, proxy settings, secrets, or Node injection settings such as `NODE_OPTIONS`. HyperFrames telemetry, update checks, and skills are disabled for its worker invocation. Remotion uses a temporary home and no license key is supplied; this does not determine vendor licensing terms or other dependency network behavior. Review current [Remotion CLI documentation](https://www.remotion.dev/docs/cli/render), [Remotion props documentation](https://www.remotion.dev/docs/passing-props), [HyperFrames CLI documentation](https://hyperframes.heygen.com/packages/cli), and [HyperFrames variables documentation](https://hyperframes.heygen.com/concepts/variables) before optional use.
 
-**Existing data and migration:** Stop Django and **all** video workers; back up the SQLite database and media together before transferring or migrating. The default database `backend/db.sqlite3` also contains other modules' data. The default storage is `media/video_editor/`; `VIDEO_EDITOR_STORAGE_ROOT` and `VIDEO_EDITOR_INBOX` can override it. Transfer the complete code including migrations, not just documentation. Migration `0007` keeps at most one active render and one active draft per project, preferring a running job, then the oldest and lowest ID; duplicates are marked failed with prior details retained, not deleted. Inspect kept and failed jobs after migration; ensure no old worker is executing them before any requeue. Reversing the migration does not reactivate failed duplicates. Migrations `0010` and `0011` add graphics-proposal and blocked-reason fields; apply the repository's migration sequence after the backup, but do not assume any migration has already been applied on the target PC. Jobs stuck running after a shutdown have no automatic recovery; stop workers and seek a safe operator/developer recovery before requeueing.
+**Existing data and migration:** Stop Django and **all** video workers; back up the SQLite database and managed media together before transferring or migrating. The default database `backend/db.sqlite3` also contains other modules' data. The default storage is `media/video_editor/`; `VIDEO_EDITOR_STORAGE_ROOT` and `VIDEO_EDITOR_INBOX` can override it. Transfer the complete code including migrations, not just documentation. Do not assume any migration has already been applied on the target PC: migrations `0012`–`0016` add guided-run/phase state, request and revision fields, worker leases, and output-checksum/retry-validation fields and constraints. These schema migrations are additive; this documentation update did not apply them to a user database. Review the migration sequence and take the backup before applying it. Earlier migration `0007` keeps at most one active render and one active draft per project, preferring a running job, then the oldest and lowest ID; duplicates are marked failed with prior details retained, not deleted. Inspect kept and failed jobs after migration; ensure no old worker is executing them before any requeue. Reversing `0007` does not reactivate failed duplicates. Migrations `0010` and `0011` add graphics-proposal and blocked-reason fields.
+
+Guided runs have lease/heartbeat recovery: the worker only recovers a run after its execution lock is free, revalidates source/checkpoint evidence, and exposes an explicit retry rather than automatically restarting work. Legacy standalone jobs do not use that guided retry workflow; a forced shutdown may require operator/developer handling. A forcibly killed native media process or orphan temporary file may also need inspection.
 
 From `backend`, apply migrations and start the local development server; in a **second** activated PowerShell terminal in `backend`, start one worker:
 
 ```powershell
 python manage.py migrate
+python manage.py check
 python manage.py runserver 127.0.0.1:8000
 # Second terminal:
 python manage.py run_video_worker
 ```
 
-**Manual end-to-end checklist:**
+**Guided Create target-PC check (not yet verified on Windows):**
+
+1. With the target project's server and one worker that you started, add a short owned recording with visible gameplay and clear speech to the configured inbox. For a facecam check, add its recording too. Open `/video/`, create a project, then choose **Create a guided video** and select the inbox recordings. Use a target PC with the configured Whisper model cached and the configured local Ollama model reporting both required capabilities.
+2. Submit Create and follow the run status and phase messages. Confirm the local preflight succeeds before analysis; if roles, order or pairing are uncertain, make the requested decision in the run page. Check that full-source analysis and a non-empty validated draft proceed to render, while an invalid/empty result does not auto-render. The UI status endpoint is project-scoped and bounded; this does not imply upload or publication.
+3. Use **Verify and download MP4** only when the run reports a completed output. Play it and inspect metadata/decodability with the FFprobe/FFmpeg checks below. Confirm the source and any earlier output remain unchanged. Then inspect generated tracks and, if desired, authorize a track revision: change an include/trim or audio gain and confirm it is a separate run/output that does not request another model draft. Check gameplay/camera synchronization and mixed audio with your own source; audio quality is not guaranteed by successful rendering.
+4. Optionally queue cancellation while work is active and retry a failed/recovered phase only after correcting the issue. Recovery is not an automatic retry. Check the target file/database/media backup before applying migrations; test the workflow on owned or generated footage.
+
+**Existing manual/review-first editor end-to-end checklist:**
 
 1. Open `http://127.0.0.1:8000/video/`, create a project, and use short recordings you own or generated samples. For a model-free render sample, from the repository root create the inbox and a new test video (this tone contains **no speech**):
 
@@ -259,6 +275,38 @@ cd backend
 python manage.py migrate
 python manage.py runserver 127.0.0.1:8000
 ```
+
+### Centralized diagnostics setup and recovery
+
+The current code writes bounded, structured Python JSONL events for requests and instrumented Video worker/run/phase/job activity. It is not a general capture of all Python logs. Diagnostics are best effort: failures can lose events without stopping the application, and they cannot reconstruct errors from before logging or events already lost or rotated.
+
+After applying migrations, create an administrator from `backend` if you do not already have one:
+
+```powershell
+python manage.py createsuperuser
+```
+
+Start the server as above, sign in at `http://127.0.0.1:8000/admin/login/` with an active superuser account, then open `http://127.0.0.1:8000/diagnostics/`. Admin login also requires staff status; Django's `createsuperuser` supplies it. Every diagnostics page, run detail and export checks active superuser status; an unauthenticated user is redirected to admin login and an authenticated non-superuser is denied. This does **not** add authentication to ordinary Video pages. Keep the server on a trusted host and network: the current development settings have `DEBUG = True` and are not production security settings.
+
+Settings are environment variables or entries in the root `.env`, loaded at startup. Set the same values for Django and every cooperating worker; restart them after changes. Choose a private local directory that resolves **outside the repository**, including after resolving symlinks. The default is `~/.personal-ai-homelab/diagnostics` under the process user's home; check that it is outside your checkout and shared by the intended processes. For example, on Windows use a private directory such as `C:\PersonalAI-Diagnostics` outside the checkout for `DIAGNOSTICS_DIR`, after arranging its access controls.
+
+| Setting | Default | Accepted values |
+| --- | --- | --- |
+| `DIAGNOSTICS_DIR` | `~/.personal-ai-homelab/diagnostics` | Nonempty path resolving outside the repository |
+| `DIAGNOSTICS_MAX_BYTES` | `5242880` | 4096–52428800 bytes per log file |
+| `DIAGNOSTICS_BACKUP_COUNT` | `5` | 0–20 rotated files in addition to the active file |
+| `DIAGNOSTICS_LOCK_WAIT_MS` | `250` | 0–2000 milliseconds |
+
+Values are checked lazily; invalid settings make diagnostics unavailable, not Django. Cooperating processes on one host must use the same directory and settings and reliable OS file locks. The active `events.jsonl`, numbered backups and `.events.lock` share a lock for writes, rotation and reads. Do not replace or unlink the lock file while processes are running. POSIX creation applies directory `0700` and file `0600`; on Windows, `chmod` does not establish private ACLs. Configure and verify Windows directory and inherited file ACLs yourself. Network/shared filesystem locking and Windows execution have not been verified; this mechanism is not protection against a hostile local user racing filesystem changes.
+
+The system page filters retained events by event type, component, severity, project/run/job/phase IDs and time; request IDs are displayed but have no UI filter. A signed-in superuser can follow **Run diagnostics** from a guided run to see its metadata, phases and correlated events, and use **Download sanitized ZIP**. The ZIP is a CSRF-protected POST and includes bounded metadata and events, not exception frames. The UI can show an allowlisted exception class and up to 12 predefined backend-relative code frames with function and line; these are not raw tracebacks. The closed schema excludes exception messages, secrets, worker tokens, absolute paths, process stderr, prompts, transcripts and media. It is not a guarantee of perfect redaction: protect logs and review an export before sharing it. New phase-less Video job failures store a fixed safe message; the project page masks historical phase-less error text, but existing database rows are not rewritten. This does not sanitize other stored data or pages. Nothing is uploaded automatically. See [security and architecture](docs/project-design.md#centralized-diagnostics-current-code) and [Video diagnostics](docs/modules/video-editor-design.md#guided-run-diagnostics).
+
+**If diagnostics are unavailable or events are missing:**
+
+1. Check the process console for the rate-limited `Diagnostics unavailable; events may be lost.` warning. Check matching configuration, outside-repository resolution, directory permissions/ACLs, disk space, lock contention and filesystem reliability. An empty or truncated timeline is not proof that no error occurred; pages can shift while logs rotate or new events arrive.
+2. Stop Django and **all** cooperating workers before examining or changing the diagnostic directory. Make a private backup of the **entire** directory, including hidden entries and numbered files, without following symlinks; protect that backup as sensitive data. Do not delete files or replace the lock to clear an error.
+3. If any `.rotation-*` entry exists, reads and writes fail closed, even if it is a file or symlink; directory scans also fail closed beyond 1024 entries. Without following links, inspect the backup and reconcile the live `events.jsonl`, numbered backups and staged artifacts; preserve all retained data, avoid overwriting existing files, and seek operator/developer help if their correct order or ownership is uncertain. After verifying the retained layout, securely archive the staging entries outside the diagnostic directory, then restart the processes. A failed rollback can temporarily exceed the configured retention limit until manual handling; a crash can also leave an incomplete layout.
+4. Recheck availability and the relevant run after restart. Missing events cannot be recovered from diagnostics alone; a reported write failure can also occur after publication. No fsync or crash-atomicity guarantee is made. For interrupted Video work, follow the [guided recovery rules](docs/modules/video-editor-design.md#progress-recovery-revisions-and-boundaries), not assumptions about a PC shutdown.
 
 ### Run tests
 

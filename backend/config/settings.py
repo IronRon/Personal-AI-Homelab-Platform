@@ -53,6 +53,7 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    'apps.core.diagnostic_middleware.DiagnosticMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -61,6 +62,14 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
+
+# Values are validated lazily by the diagnostic service, not during startup.
+DIAGNOSTICS_DIR = os.environ.get(
+    'DIAGNOSTICS_DIR', str(Path.home() / '.personal-ai-homelab' / 'diagnostics')
+)
+DIAGNOSTICS_MAX_BYTES = os.environ.get('DIAGNOSTICS_MAX_BYTES', '5242880')
+DIAGNOSTICS_BACKUP_COUNT = os.environ.get('DIAGNOSTICS_BACKUP_COUNT', '5')
+DIAGNOSTICS_LOCK_WAIT_MS = os.environ.get('DIAGNOSTICS_LOCK_WAIT_MS', '250')
 
 ROOT_URLCONF = 'config.urls'
 
@@ -158,6 +167,10 @@ OLLAMA_MODEL = os.environ.get(
 
 OLLAMA_TIMEOUT_SECONDS = int(
     os.environ.get('OLLAMA_TIMEOUT_SECONDS', '120')
+)
+
+OLLAMA_NUM_CTX = int(
+    os.environ.get('OLLAMA_NUM_CTX', '8192')
 )
 
 OLLAMA_THINK = os.environ.get(

@@ -1,0 +1,19 @@
+{% extends 'core/diagnostics_base.html' %}
+{% block diagnostic_content %}
+<h1>System diagnostics</h1>
+<p>Filters apply to retained structured events only. <a href="">Refresh</a></p>
+<section aria-labelledby="filter-heading">
+  <h2 id="filter-heading">Filter events</h2>
+  <form method="get">
+    {{ form.non_field_errors }}
+    {% if form.offset.errors %}<p>Invalid page offset: {{ form.offset.errors }}</p>{% endif %}
+    <div class="fields">
+      {% for field in form.visible_fields %}
+        <div class="field">{{ field.label_tag }} {{ field }} {{ field.errors }} {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}</div>
+      {% endfor %}
+    </div>
+    <p><button class="button" type="submit">Apply filters</button></p>
+  </form>
+</section>
+{% if result %}{% include 'core/diagnostics_events.html' %}{% endif %}
+{% endblock %}
