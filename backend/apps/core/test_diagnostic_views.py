@@ -1,6 +1,7 @@
 import io
 import json
 import tempfile
+from datetime import date, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 from zipfile import ZipFile
@@ -96,6 +97,117 @@ class DiagnosticViewsTests(TestCase):
         self.assert_private(failed)
         self.assertNotContains(failed, 'SECRET', status_code=500)
 
+    def test_monitoring_is_superuser_only(self):
+        client = Client()
+        minimal = {
+            'snapshot_at': '2026-01-31T12:00:00+00:00', 'start_at': None,
+            'lookback_days': 90, 'lookback_config': 'configured',
+            'max_lookback_days': 366, 'max_rows_per_cohort': 10_000,
+            'availability': 'complete',
+            'runs': {'availability': 'complete', 'rows_examined': 0, 'groups': []},
+            'jobs': {'availability': 'complete', 'rows_examined': 0, 'groups': []},
+        }
+        observation = {
+            'label': 'last recorded activity', 'checked_at': '2026-01-31T12:00:00+00:00',
+            'availability': 'unknown', 'truncated': False, 'event_type': None,
+            'observed_at': None, 'freshness': 'unknown', 'stale_after_seconds': 86_400,
+        }
+        with patch.object(diagnostic_views.monitoring, 'aggregate_snapshot', return_value=minimal) as aggregate, \
+             patch.object(diagnostic_views.monitoring, 'worker_observation', return_value=observation) as worker:
+            for user, expected in [(None, 302), (self.user, 403), (self.staff, 403), (self.admin, 200)]:
+                if user:
+                    client.force_login(user)
+                response = client.get(self.urls[0])
+                self.assertEqual(response.status_code, expected)
+                self.assert_private(response)
+            aggregate.assert_called_once_with()
+            worker.assert_called_once_with()
+
+    def test_dashboard_renders_complete_snapshots_and_worker_observation(self):
+        self.client.force_login(self.admin)
+        groups = [
+            {'utc_day': (date(2025, 11, 2) + timedelta(days=day % 90)).isoformat(),
+             'status': 'failed' if day >= 90 else 'completed', 'count': 1,
+             'duration_sample_size': 1, 'mean_duration_seconds': 12.5}
+            for day in range(1, diagnostic_views.SNAPSHOT_GROUP_LIMIT + 2)
+        ]
+        groups.sort(key=lambda group: (group['utc_day'], group['status']))
+        aggregate = {
+            'snapshot_at': '2026-01-31T12:00:00+00:00',
+            'start_at': '2025-11-02T12:00:00+00:00',
+            'lookback_days': 90, 'lookback_config': 'configured',
+            'max_lookback_days': 366, 'max_rows_per_cohort': 10_000,
+            'availability': 'complete',
+            'runs': {'availability': 'complete', 'rows_examined': 101, 'groups': groups},
+            'jobs': {'availability': 'complete', 'rows_examined': 0, 'groups': []},
+        }
+        worker = {
+            'label': 'last recorded activity', 'checked_at': '2026-01-31T12:00:00+00:00',
+            'availability': 'available', 'truncated': False,
+            'event_type': 'worker.completed', 'observed_at': '2026-01-31T11:59:00+00:00',
+            'freshness': 'recent', 'stale_after_seconds': 86_400,
+        }
+        with patch.object(diagnostic_views.monitoring, 'aggregate_snapshot', return_value=aggregate), \
+             patch.object(diagnostic_views.monitoring, 'worker_observation', return_value=worker):
+            response = self.client.get(self.urls[0])
+        self.assertEqual(response.status_code, 200)
+        self.assert_private(response)
+        self.assertContains(response, 'Run and job creation cohorts')
+        self.assertContains(response, 'independent cohorts')
+        self.assertContains(response, 'not historical')
+        self.assertContains(response, '2026-01-31T12:00:00+00:00')
+        self.assertContains(response, '12.5 seconds · n=1')
+        self.assertContains(response, '1 older day/status groups are not shown.')
+        self.assertContains(response, 'completed · 1')
+        self.assertContains(
+            response,
+            'No matching records were found for this cohort in the stated creation window.',
+        )
+        self.assertContains(response, 'Freshness: recent')
+        self.assertContains(response, 'does not establish worker health')
+        self.assertNotContains(response, 'SECRET')
+
+    def test_dashboard_incomplete_unavailable_and_unknown_are_explicit(self):
+        self.client.force_login(self.admin)
+        partial = {
+            'snapshot_at': '2026-01-31T12:00:00+00:00',
+            'start_at': '2025-11-02T12:00:00+00:00',
+            'lookback_days': 90, 'lookback_config': 'configured',
+            'max_lookback_days': 366, 'max_rows_per_cohort': 10_000,
+            'availability': 'incomplete',
+            'runs': {'availability': 'incomplete', 'rows_examined': 10_000,
+                     'groups': [{'utc_day': '2026-01-31', 'status': 'unknown', 'count': 4,
+                                 'duration_sample_size': 0, 'mean_duration_seconds': None}]},
+            'jobs': {'availability': 'unavailable', 'rows_examined': None, 'groups': []},
+        }
+        observation = {
+            'label': 'last recorded activity', 'checked_at': '2026-01-31T12:00:00+00:00',
+            'availability': 'truncated', 'truncated': True,
+            'event_type': 'worker.started', 'observed_at': '2026-01-29T12:00:00+00:00',
+            'freshness': 'stale', 'stale_after_seconds': 86_400,
+        }
+        with patch.object(diagnostic_views.monitoring, 'aggregate_snapshot', return_value=partial), \
+             patch.object(diagnostic_views.monitoring, 'worker_observation', return_value=observation):
+            response = self.client.get(self.urls[0])
+        self.assertContains(response, 'Data: incomplete')
+        self.assertContains(response, 'Counts and duration samples shown here may be incomplete.')
+        self.assertContains(response, 'unknown · 4')
+        self.assertContains(response, 'Unknown · n=0 (no valid duration samples)')
+        self.assertContains(response, 'Data: unavailable')
+        self.assertContains(response, 'Freshness: stale')
+        self.assertContains(response, 'The scan was truncated')
+
+        unavailable_worker = {**observation, 'availability': 'unavailable', 'truncated': None,
+                              'event_type': None, 'observed_at': None, 'freshness': 'unknown'}
+        with patch.object(diagnostic_views.monitoring, 'aggregate_snapshot',
+                          side_effect=RuntimeError('private failure')), \
+             patch.object(diagnostic_views.monitoring, 'worker_observation', return_value=unavailable_worker):
+            response = self.client.get(self.urls[0])
+        self.assertContains(response, 'Aggregate snapshot is unavailable; no counts are inferred.')
+        self.assertContains(response, 'No usable last-activity timestamp is available.')
+        self.assertContains(response, 'Scan truncation could not be determined.')
+        self.assertNotContains(response, 'private failure')
+
     def test_guided_link_only_for_active_superuser(self):
         url = reverse('video_guided_run', args=[self.project.pk, self.run.pk])
         target = self.urls[1]
@@ -119,6 +231,7 @@ class DiagnosticViewsTests(TestCase):
         first = self.client.get(self.urls[0], {'event_type': 'phase.started', 'run_id': str(self.run.pk)})
         self.assertContains(first, 'Next page')
         self.assertContains(first, 'attempt: 54')
+        self.assertContains(first, 'Open run details')
         self.assertNotContains(first, 'attempt: 0')
         next_page = self.client.get(self.urls[0], {'event_type': 'phase.started',
                                                    'run_id': str(self.run.pk), 'offset': 50})

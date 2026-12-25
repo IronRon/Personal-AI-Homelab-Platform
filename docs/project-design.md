@@ -1,8 +1,8 @@
 # Personal AI Homelab Platform — Living Project Design
 
 > **Document status:** Living design document — early research and design  
-> **Version:** 0.3.0  
-> **Last updated:** 2026-10-25
+> **Version:** 1.0.0
+> **Last updated:** 2026-12-25
 > **Research snapshot:** 2026-10-11  
 > **Intended path:** `docs/project-design.md`  
 > **Implementation status:** Food is in early implementation; platform-wide architecture remains provisional
@@ -1138,6 +1138,28 @@ The per-host stream uses a common advisory OS lock for appends, rotation and rea
 
 Diagnostics fail open for application work: storage/configuration/lock failures issue a constant rate-limited console warning and may lose events. Rotation stages the new event and attempts rollback; an unresolved `.rotation-*` entry blocks subsequent diagnostic reads and writes until an operator backs up, reconciles and archives it. Retention can temporarily be exceeded after failed rollback. Process or OS crashes can leave incomplete layouts; there is no fsync or crash-atomicity promise. POSIX permission modes do not substitute for Windows ACLs, reliable local filesystem locking or host security; hostile local filesystem races are outside the protection boundary. Windows and network-filesystem behavior remain unverified.
 
+#### Ollama usage diagnostics
+
+`OLLAMA_NUM_CTX` configures the context sent with chat requests; its default is `8192`. Each allowlisted chat operation can record its operation/outcome, configured context size when it falls within the diagnostic schema's numeric bound, measured serialized request/response byte sizes, bounded elapsed time, and exact-integer provider usage/timing metrics when those fields are present and valid. Capability checks record only their operation, outcome and bounded transport measurements, not chat-generation metrics. Failure classification uses closed categories; narrowly recognized Ollama error envelopes can identify conditions such as a missing model, exhausted context or exhausted resources, while ambiguous or unrecognized responses remain generic HTTP/unknown failures.
+
+The diagnostic schema does not accept the model name, prompts, message history, model output or reasoning, tool payloads, provider response bodies, URL/headers, exception messages or raw error text. It does not infer token counts from byte counts. These restrictions apply to this diagnostic stream, not to other application storage or logging. The configured context value is not evidence that any particular model is available or behaves as expected.
+
+#### Derived monitoring snapshots and worker observations
+
+The monitoring service derives bounded aggregates from durable Video run and job rows; it does not build a transition ledger from diagnostic events. Runs and jobs are independent cohorts by their own creation timestamps, so a retried job contributes another job attempt, not another run. The default inclusive UTC lookback is 90 days; `MONITORING_AGGREGATE_LOOKBACK_DAYS` accepts canonical integer values from 1 to 366. Each cohort examines at most 10,000 rows, independently. Grouped counts use each record's current status at query time, not status-at-transition history. Valid start/completion timestamps contribute a mean-duration sample; other records may count without contributing a duration sample.
+
+The two cohort queries are independent and are not an atomic snapshot. A cohort may be incomplete at its row cap or unavailable on query/configuration error; invalid lookback configuration returns unavailable cohorts without querying. These are bounded derived counts, not exactly-once accounting or guaranteed all-time totals. Query execution itself has no hard time bound. The aggregate DTO omits record IDs, paths, provider payloads and private record content. Dashboard presentation is evolving; this describes the service data and its limitations rather than promising a particular chart or card.
+
+The worker observation examines only the newest 200 retained Video diagnostic events for `worker.started`, `worker.completed` or `worker.failed`. A 24-hour age threshold labels an observed event stale; it does not identify a live process. Disabled/lost/rotated logs, truncation, lock contention and clock changes can hide activity. Thus an observed event cannot establish current worker presence or health, and a `worker.completed` event does not prove present-day shutdown; absence of an event proves neither that work did nor did not occur. Guided run lease recovery remains a separate explicit workflow: lease expiry alone is not proof of a dead worker, and recovery requires obtaining the job lock and validating checkpoints/source before an explicit retry.
+
+#### Severity-based time retention
+
+The current defaults retain valid `DEBUG`/`INFO` records for 24 hours, `WARNING`/`ERROR` for 72 hours and `CRITICAL` for 168 hours, evaluated against UTC timestamps. Retention is enabled by default. The three hour values must each be 1–720 and ordered from routine through warning to critical; the interval is 10–3600 seconds (default 60), and each tick's byte budget is 65536–1048576 (default 262144). The enable flag accepts boolean values or `true`/`false`/`1`/`0` strings. Invalid settings disable maintenance without preventing application startup.
+
+`maintain_diagnostics` is dry-run by default; destructive work requires the explicit `--apply` option. A tick processes a bounded step of one file, at most 2000 records and its configured byte budget. The CLI limits a request to 1–1000 ticks. The long-running Video worker schedules bounded apply work off its job thread; `run_video_worker --once` does not schedule a maintenance timer. Busy locks, concurrent preparation, source rotation, or a large backlog can defer completion; failures are best effort and do not stop ordinary application work.
+
+Time expiry applies only to complete records that validate against the known schema and UTC timestamp rules. Opaque/unknown records and trailing fragments are copied verbatim; future timestamps are retained. Oversized or changed sources, uncertain preparation and unresolved publication artifacts are preserved or block work rather than being automatically deleted. The separate JSONL size/file cap may evict the oldest eligible backup earlier than its severity age limit, but only when its records can be validated or a matching sealed-file certificate proves eligibility. Unprovable size eviction blocks that rotation. There is no hard filesystem-operation deadline or automatic cleanup/recovery guarantee for uncertain scratch/publication artifacts; use the documented manual recovery procedure if they are encountered. See the [README retention and recovery guidance](../README.md#severity-based-time-retention).
+
 ## 15.2 AI-specific threats
 
 ### Prompt injection from imported content
@@ -1646,6 +1668,7 @@ This table is a summary. Important decisions should later receive individual fil
 | 0.7.0 | 2026-12-16 | Recorded the narrow optional Remotion/HyperFrames adapters, proposal revocation and adjacency recovery, restricted subprocess environment, and pending final test/target-PC validation. |
 | 0.8.0 | 2026-12-16 | Recorded the final supplied 182-pass/zero-skip Video/Assistant test run and successful Django/in-memory migration-drift checks; actual graphics, target-PC, and real-model checks remain pending. |
 | 0.9.0 | 2026-12-23 | Documented current centralized diagnostics code, security and operational boundaries; no tests were run for this documentation update. |
+| 1.0.0 | 2026-12-25 | Documented configured Ollama usage diagnostics, bounded derived monitoring and worker-observation semantics, and conservative severity/time retention; no tests or runtime checks were run for this documentation update. |
 
 ## 23.2 Experiments and findings
 

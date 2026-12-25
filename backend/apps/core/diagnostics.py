@@ -14,6 +14,7 @@ Event types (prefix followed by each suffix):
   phase: queued, started, completed, failed, cancelled, retry_requested
   process: started, completed, failed, cancelled, timed_out
   frames: cleanup_failed
+  ollama: completed, failed
 Components: core, http, worker, video_editor, food, assistant.
 Severities: DEBUG, INFO, WARNING, ERROR, CRITICAL.
 Categorical fields:
@@ -23,8 +24,65 @@ Categorical fields:
            recovered, unknown
   phase: import, sources, preflight, track_revision, pairing, analysis,
          transcription, frames, audio, draft, render, validation, unknown
+  operation: chat, capabilities
+  error_category: connection, timeout, model_missing, unsupported_capability,
+                  context_exhausted, http, invalid_provider_json,
+                  invalid_response_envelope, invalid_model_json, plan_validation,
+                  resource_exhausted, request_too_large, response_too_large,
+                  invalid_request, unknown
 Unknown/invalid fields are omitted. attempt/revision (0..1000000), duration_ms
 (0..86400000), http_status (100..599) must be exact integers (not bools).
+AI owner handoff: emit one terminal ollama.completed or ollama.failed event per
+operation via log_event, using component assistant or video_editor and trusted
+application IDs where available. Failed emissions use WARNING/ERROR (other
+valid severities are promoted to ERROR); outcome uses the existing closed enum.
+Use error_category=unknown when the cause is unknown, never guess from raw text.
+Optional request_bytes/response_bytes (0..52428800), context_size (0..1048576),
+prompt_eval_count/eval_count (0..1000000000), and total_duration_ns,
+load_duration_ns, prompt_eval_duration_ns, eval_duration_ns (0..86400000000000)
+are exact integers. Caller must supply only trustworthy, validated measurements:
+bytes are measured serialized payload sizes, context_size is configured context,
+counts/timings are validated provider metadata, duration_ms is elapsed monotonic
+time. Omit unavailable/untrustworthy values; never infer tokens from bytes.
+No model name, text, URL/headers, provider bodies, prompts, transcripts, paths,
+stderr, tokens, credentials or command arguments are accepted as metadata.
+This is a schema extension only, not a provider hook, retention or aggregate API.
+diagnostic_correlation(*, project_id=None, run_id=None, phase_id=None, job_id=None)
+is a context manager for trusted application IDs, never worker tokens/payloads.
+Omitted/None IDs inherit the outer scope; invalid IDs are omitted (and mask that
+outer ID) without raising. Explicit non-None log_event IDs take precedence and
+retain their existing rejection rules. Context resets in finally, including
+nested/async use. It does not alter request_id_context or request_id semantics.
+Threads have independent context; new async tasks inherit a context snapshot.
+
+diagnostic_terminal(stream=None) installs a process-local observer for its with
+scope (default sys.stderr). It renders only TERMINAL_EVENT_TYPES, validated IDs,
+phase/status/outcome/duration_ms/error_category. No exception details or other
+metadata are rendered. Requests, process chatter, queue/claim-rejection events
+and unsupported heartbeat/idle events are not rendered. It observes validated
+DTOs even if storage fails, never writes/retries a persistent event, and detaches
+only its own handler in finally. It revalidates a bounded plain-JSON snapshot,
+not Python objects' string/format methods. Formatted lines enter a 32-entry queue
+nonblockingly; a daemon drains it. Full queues drop terminal-only output. Drops
+and output failures schedule a constant warning on a separate daemon, at most
+once per minute, never writing to a stream on the emitting thread. A blocked
+warning stream cannot create more warning threads while its daemon is alive.
+Install once per worker process; nested
+installation on the same stream shares the observer without duplicate output.
+Last detach allows at most 50 ms for draining/join, outside the installation
+lock. A permanently blocked stream can leave a daemon alive; at most four
+drainers per process are allowed, including detached ones. Further installations
+fail open until a drainer exits. Output may arrive after detach or be lost on
+exit. This is best effort, not a durable audit; no job/retention hooks are added.
+Existing persistent-storage locking/warning behavior is unchanged by this hook.
+Time retention uses diagnostic_retention.maintain_diagnostics_tick (dry-run by
+default) and an explicit worker timer scheduling API; imports never apply it.
+Existing records need no migration. Unknown records/tails are protected: size
+eviction requires bounded validation or a matching sealed-file certificate.
+Unprovable eviction, partial tails, unsupported names or nonempty backups above
+the configured count stop emission rather than destroying data. Existing files
+may consequently exceed newly reduced caps; no transition cleanup is performed.
+Unresolved retention publication stages use the existing .rotation-* guard.
 IDs are positive signed 64-bit integers or canonical lowercase UUID strings;
 request_id is UUID only. Explicit IDs must come from trusted application state,
 never request headers. If request_id is omitted, the request context is used.
@@ -72,12 +130,14 @@ layout. No fsync or crash atomicity is promised. A failure reported after
 publication can still mean an event was written. Failed partial appends are
 truncated where possible; a later writer repairs an incomplete tail.
 """
+from contextlib import contextmanager
 import contextvars
 import datetime as dt
 import json
 import logging
 import os
 from pathlib import Path
+import queue
 import re
 import stat
 import sys
@@ -101,6 +161,17 @@ _warning_lock = threading.Lock()
 _warning_local = threading.local()
 _thread_lock = threading.Lock()
 request_id_context = contextvars.ContextVar('diagnostic_request_id', default=None)
+_correlation_context = contextvars.ContextVar('diagnostic_correlation', default=None)
+_terminal_local = threading.local()
+_terminal_install_lock = threading.Lock()
+_TERMINAL_QUEUE_SIZE = 32
+_TERMINAL_JOIN_SECONDS = 0.05
+_TERMINAL_MAX_DRAINERS = 4
+_TERMINAL_WARNING = 'Terminal diagnostics unavailable; output may be lost.\n'
+_terminal_drainers = []
+_terminal_warning_lock = threading.Lock()
+_terminal_warning_time = None
+_terminal_warning_thread = None
 
 # Explicit vocabularies prevent arbitrary user/model text entering the stream.
 EVENT_TYPES = frozenset({
@@ -116,9 +187,22 @@ EVENT_TYPES = frozenset({
     'process.started', 'process.completed', 'process.failed',
     'process.cancelled', 'process.timed_out',
     'frames.cleanup_failed',
+    'ollama.completed', 'ollama.failed',
 })
 COMPONENTS = frozenset({'core', 'http', 'worker', 'video_editor', 'food', 'assistant'})
 SEVERITIES = frozenset({'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'})
+TERMINAL_EVENT_TYPES = frozenset({
+    'worker.started', 'worker.completed', 'worker.failed',
+    'job.claimed', 'job.started', 'job.completed', 'job.failed', 'job.cancelled',
+    'job.cancellation_requested',
+    'run.started', 'run.completed', 'run.failed', 'run.cancelled',
+    'run.recovery_started', 'run.recovery_completed', 'run.recovery_blocked',
+    'run.decision_required',
+    'run.retry_requested',
+    'phase.started', 'phase.completed', 'phase.failed', 'phase.cancelled',
+    'phase.retry_requested',
+    'ollama.completed', 'ollama.failed',
+})
 _ID_KEYS = ('request_id', 'project_id', 'run_id', 'phase_id', 'job_id')
 _CATEGORIES = {
     'status': frozenset({'started', 'running', 'queued', 'completed', 'failed',
@@ -129,9 +213,24 @@ _CATEGORIES = {
     'phase': frozenset({'import', 'sources', 'preflight', 'track_revision',
                         'pairing', 'analysis', 'transcription', 'frames',
                         'audio', 'draft', 'render', 'validation', 'unknown'}),
+    'operation': frozenset({'chat', 'capabilities'}),
+    'error_category': frozenset({
+        'connection', 'timeout', 'model_missing', 'unsupported_capability',
+        'context_exhausted', 'http', 'invalid_provider_json',
+        'invalid_response_envelope', 'invalid_model_json', 'plan_validation',
+        'resource_exhausted', 'request_too_large', 'response_too_large',
+        'invalid_request', 'unknown',
+    }),
 }
 _NUMBERS = {'attempt': (0, 1000000), 'revision': (0, 1000000),
-            'duration_ms': (0, 86400000), 'http_status': (100, 599)}
+            'duration_ms': (0, 86400000), 'http_status': (100, 599),
+            'request_bytes': (0, 52428800), 'response_bytes': (0, 52428800),
+            'context_size': (0, 1048576),
+            'prompt_eval_count': (0, 1000000000), 'eval_count': (0, 1000000000),
+            'total_duration_ns': (0, 86400000000000),
+            'load_duration_ns': (0, 86400000000000),
+            'prompt_eval_duration_ns': (0, 86400000000000),
+            'eval_duration_ns': (0, 86400000000000)}
 # Only these exact application files can appear in exception frames.
 _FRAME_FILES = frozenset({
     'apps/core/diagnostics.py', 'apps/core/diagnostic_middleware.py',
@@ -226,6 +325,24 @@ def _id(value, request=False):
     raise ValueError('invalid id')
 
 
+@contextmanager
+def diagnostic_correlation(*, project_id=None, run_id=None, phase_id=None, job_id=None):
+    """Scope trusted IDs; invalid overrides mask outer IDs without raising."""
+    ids = dict(_correlation_context.get() or {})
+    for key, value in dict(project_id=project_id, run_id=run_id,
+                           phase_id=phase_id, job_id=job_id).items():
+        if value is not None:
+            try:
+                ids[key] = _id(value)
+            except Exception:
+                ids.pop(key, None)
+    token = _correlation_context.set(ids)
+    try:
+        yield
+    finally:
+        _correlation_context.reset(token)
+
+
 def _exception_data(exc):
     if not isinstance(exc, BaseException):
         raise ValueError('invalid exception')
@@ -252,6 +369,8 @@ def _exception_data(exc):
 def _event(event_type, component, ids, severity, fields, exception):
     if event_type not in EVENT_TYPES or component not in COMPONENTS or severity not in SEVERITIES:
         raise ValueError('invalid event')
+    if event_type == 'ollama.failed' and severity not in {'WARNING', 'ERROR'}:
+        raise ValueError('invalid failure severity')
     event = {'timestamp': dt.datetime.now(dt.timezone.utc).isoformat(),
              'event_type': event_type, 'component': component, 'severity': severity}
     for key, value in ids.items():
@@ -370,12 +489,31 @@ def _repair_tail(fd, size):
         raise OSError('short read')
     if tail.endswith(b'\n'):
         return size
-    last = tail.rfind(b'\n')
-    if last < 0 and size > take:
-        raise OSError('incomplete tail exceeds limit')
-    valid_size = size - take + last + 1
-    os.ftruncate(fd, valid_size)
-    return valid_size
+    # A previous process or legacy file may own these bytes. Never silently
+    # erase a fragment; diagnostic failure must not change application work.
+    raise OSError('incomplete diagnostic tail')
+
+
+def _check_backup_layout(directory, backups, maximum=None):
+    with os.scandir(directory) as entries:
+        for index, entry in enumerate(entries):
+            if index >= _SCAN_ENTRIES:
+                raise OSError('diagnostic directory limit')
+            if not entry.name.startswith(_NAME) or entry.name == _NAME:
+                continue
+            match = re.fullmatch(r'events\.jsonl\.([1-9][0-9]?)', entry.name)
+            if match is None or int(match[1]) > 20:
+                raise OSError('unsupported diagnostic backup')
+            if int(match[1]) > backups or maximum is not None:
+                fd = _open(directory / entry.name, os.O_RDONLY)
+                try:
+                    size = os.fstat(fd).st_size
+                    if int(match[1]) > backups and size:
+                        raise OSError('protected previous backup')
+                    if maximum is not None and size > maximum:
+                        raise OSError('protected oversized backup')
+                finally:
+                    os.close(fd)
 
 
 def _check_staging(directory):
@@ -388,6 +526,14 @@ def _check_staging(directory):
 
 def _rotate(directory, backups, data):
     """Stage an event and preserve old files on recoverable rename failures."""
+    from .diagnostic_retention import may_evict
+    _check_backup_layout(directory, backups)
+    oldest = directory / (_NAME if backups == 0 else f'{_NAME}.{backups}')
+    try:
+        if not may_evict(directory, oldest):
+            raise OSError('protected diagnostic records')
+    except FileNotFoundError:
+        pass
     stage = Path(tempfile.mkdtemp(prefix='.rotation-', dir=directory))
     new = stage / 'event'
     old = []
@@ -453,10 +599,13 @@ def _append(data):
     directory, maximum, backups, wait = _config()
     with _Locked(directory, wait, True):
         _check_staging(directory)
+        _check_backup_layout(directory, backups, maximum)
         path = directory / _NAME
         fd = _open(path, os.O_RDWR | os.O_CREAT)
         try:
             size = _repair_tail(fd, os.fstat(fd).st_size)
+            if size > maximum:
+                raise OSError('protected oversized stream')
             if size + len(data) <= maximum:
                 os.lseek(fd, size, os.SEEK_SET)
                 try:
@@ -494,13 +643,161 @@ _logger.addHandler(_EventHandler())
 _logger.propagate = False
 
 
+def _terminal_warn():
+    """Schedule only a constant warning; never perform caller-thread I/O."""
+    global _terminal_warning_time, _terminal_warning_thread
+    if not _terminal_warning_lock.acquire(blocking=False):
+        return
+    try:
+        now = time.monotonic()
+        if ((_terminal_warning_thread is not None and _terminal_warning_thread.is_alive())
+            or (_terminal_warning_time is not None and now - _terminal_warning_time < 60)):
+            return
+        _terminal_warning_time = now
+        stream = sys.stderr
+
+        def write_warning():
+            _terminal_local.active = True
+            try:
+                stream.write(_TERMINAL_WARNING)
+            except Exception:
+                pass
+            finally:
+                _terminal_local.active = False
+
+        _terminal_warning_thread = threading.Thread(
+            target=write_warning, name='diagnostic-terminal-warning', daemon=True,
+        )
+        _terminal_warning_thread.start()
+    except Exception:
+        pass
+    finally:
+        _terminal_warning_lock.release()
+
+
+class _TerminalHandler(logging.Handler):
+    def __init__(self, stream):
+        super().__init__()
+        self.stream = stream
+        self.users = 0
+        self.pending = queue.Queue(maxsize=_TERMINAL_QUEUE_SIZE)
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(
+            target=self._drain, name='diagnostic-terminal-drain', daemon=True,
+        )
+
+    def handle(self, record):
+        # No Handler lock or stream I/O on the event-emitting thread.
+        self.emit(record)
+        return True
+
+    def _drain(self):
+        _terminal_local.active = True
+        try:
+            while not self.stopped.is_set() or not self.pending.empty():
+                try:
+                    line = self.pending.get(timeout=0.01)
+                except queue.Empty:
+                    continue
+                try:
+                    self.stream.write(line)
+                except Exception:
+                    _terminal_warn()
+                finally:
+                    self.pending.task_done()
+        finally:
+            _terminal_local.active = False
+
+    def stop(self):
+        self.stopped.set()
+        if self.thread.ident is not None and self.thread is not threading.current_thread():
+            self.thread.join(timeout=_TERMINAL_JOIN_SECONDS)
+        super().close()
+
+    def emit(self, record):
+        if self.stopped.is_set() or getattr(_terminal_local, 'active', False):
+            return
+        _terminal_local.active = True
+        try:
+            if record.name != _logger.name:
+                return
+            # Use the same bounded wire representation as persistence. A valid
+            # str/int subclass must never supply its own terminal formatting.
+            data = json.dumps(getattr(record, 'event', None), ensure_ascii=True,
+                              separators=(',', ':'))
+            if len(data) + 1 > _MAX_EVENT:
+                return
+            event = json.loads(data)
+            if (not _valid_stored(event)
+                or event['event_type'] not in TERMINAL_EVENT_TYPES):
+                return
+            parts = [event['event_type']]
+            for key in _ID_KEYS:
+                if event.get(key) is not None:
+                    parts.append(f'{key}={_id(event[key], request=key == "request_id")}')
+            fields = event.get('fields') or {}
+            for key in ('phase', 'status', 'outcome', 'duration_ms', 'error_category'):
+                if key in fields:
+                    parts.append(f'{key}={fields[key]}')
+            self.pending.put_nowait(' '.join(parts) + '\n')
+        except Exception:
+            _terminal_warn()
+        finally:
+            _terminal_local.active = False
+
+
+@contextmanager
+def diagnostic_terminal(stream=None):
+    """Observe safe lifecycle DTOs in this process; never persist an event."""
+    stream = sys.stderr if stream is None else stream
+    handler = None
+    try:
+        with _terminal_install_lock:
+            handler = next((item for item in _logger.handlers
+                            if isinstance(item, _TerminalHandler)
+                            and item.stream is stream), None)
+            if handler is None:
+                _terminal_drainers[:] = [item for item in _terminal_drainers if item.thread.is_alive()]
+                if len(_terminal_drainers) >= _TERMINAL_MAX_DRAINERS:
+                    raise RuntimeError('terminal drainer limit')
+                handler = _TerminalHandler(stream)
+                handler.thread.start()
+                _terminal_drainers.append(handler)
+                _logger.addHandler(handler)
+            handler.users += 1
+    except Exception:
+        if handler is not None and handler.users == 0:
+            handler.stopped.set()
+        handler = None
+        _terminal_warn()
+    try:
+        yield
+    finally:
+        if handler is not None:
+            try:
+                with _terminal_install_lock:
+                    handler.users -= 1
+                    if handler.users == 0:
+                        _logger.removeHandler(handler)
+                        handler.stopped.set()
+                if handler.users == 0:
+                    handler.stop()
+            except Exception:
+                _terminal_warn()
+
+
 def log_event(event_type, component, *, request_id=None, project_id=None,
               run_id=None, phase_id=None, job_id=None, severity='INFO',
               fields=None, exception=None):
     """Write an allowlisted event; return False on invalid input or failure."""
     try:
+        if event_type == 'ollama.failed' and severity in SEVERITIES:
+            severity = severity if severity in {'WARNING', 'ERROR'} else 'ERROR'
         ids = dict(request_id=request_id if request_id is not None else request_id_context.get(),
                    project_id=project_id, run_id=run_id, phase_id=phase_id, job_id=job_id)
+        for key, value in (_correlation_context.get() or {}).items():
+            if ids[key] is None:
+                ids[key] = value
         event = _event(event_type, component, ids, severity, fields, exception)
         result = [False]
         record = _logger.makeRecord(_logger.name, logging.INFO, '', 0, '', (), None,
@@ -590,7 +887,9 @@ def read_events(*, limit=50, offset=0, event_type=None, component=None,
             _check_staging(directory)
             lines = []
             remaining = _READ_BYTES
-            for index in range(backups + 1):
+            # Previously configured canonical backups stay readable after a
+            # count reduction. Existing byte/line/page limits remain unchanged.
+            for index in range(21):
                 path = directory / (_NAME if index == 0 else f'{_NAME}.{index}')
                 try:
                     fd = _open(path, os.O_RDONLY)

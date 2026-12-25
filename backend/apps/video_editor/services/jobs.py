@@ -10,7 +10,7 @@ from django.db.models import Exists, F, OuterRef
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from apps.core.diagnostics import log_event
+from apps.core.diagnostics import diagnostic_correlation, log_event
 from apps.video_editor.models import VideoJob, VideoRun, VideoRunPhase
 from .audio_analysis import analyze_audio_job
 from .drafting import draft_job
@@ -55,6 +55,27 @@ def _job_ids(job):
     except Exception:
         pass
     return ids
+
+
+@contextmanager
+def _safe_correlation(ids):
+    """Diagnostics must not prevent execution or mask its exception."""
+    scope = None
+    try:
+        # None inherits an outer scope; invalid sentinels instead mask missing
+        # run/phase IDs for standalone jobs.
+        scope = diagnostic_correlation(**{'run_id': 0, 'phase_id': 0, **ids})
+        scope.__enter__()
+    except Exception:
+        scope = None
+    try:
+        yield
+    finally:
+        if scope is not None:
+            try:
+                scope.__exit__(None, None, None)
+            except Exception:
+                pass
 
 
 def _phase_event(event_type, project_id, phase_id, *, exception=None):
@@ -519,11 +540,12 @@ def run_next_job():
         if not claimed:
             diagnostic_event('worker.claim_rejected', **_job_ids(job), fields={'outcome': 'failure'})
             return False
-        diagnostic_event('job.claimed', **_job_ids(job))
-        diagnostic_event('job.started', **_job_ids(job))
         try:
-            with _heartbeating(job.pk, token), process_diagnostic_context(**_job_ids(job)):
-                return _execute_claimed_job(job, token)
+            with _safe_correlation(_job_ids(job)):
+                diagnostic_event('job.claimed', **_job_ids(job))
+                diagnostic_event('job.started', **_job_ids(job))
+                with _heartbeating(job.pk, token), process_diagnostic_context(**_job_ids(job)):
+                    return _execute_claimed_job(job, token)
         finally:
             # Graceful interruption has already unwound/reaped owned work.
             # SIGKILL cannot run this; its last bounded lease must expire first.

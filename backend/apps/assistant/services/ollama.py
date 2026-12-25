@@ -4,12 +4,15 @@ import binascii
 import ipaddress
 import json
 import socket
+import time
 from dataclasses import dataclass, field
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 from django.conf import settings
+
+from apps.core.diagnostics import log_event
 
 
 RECOGNIZED_OLLAMA_CAPABILITIES = frozenset({
@@ -24,6 +27,72 @@ MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_CHAT_REQUEST_BYTES = 24 * 1024 * 1024
 MAX_PROVIDER_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_HTTP_ERROR_BYTES = 4096
+
+_METRIC_LIMITS = {
+    "prompt_eval_count": 1_000_000_000,
+    "eval_count": 1_000_000_000,
+    "total_duration_ns": 86_400_000_000_000,
+    "load_duration_ns": 86_400_000_000_000,
+    "prompt_eval_duration_ns": 86_400_000_000_000,
+    "eval_duration_ns": 86_400_000_000_000,
+}
+
+
+def _bounded_integer(fields, name, value, maximum, minimum=0):
+    if type(value) is int and minimum <= value <= maximum:
+        fields[name] = value
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate key.")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError("Non-finite JSON constant.")
+
+
+def _strict_json_loads(body):
+    return json.loads(
+        body.decode("utf-8"),
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_json_constant,
+    )
+
+
+def _http_error_category(exc, model):
+    """Classify only complete, unambiguous, known Ollama error envelopes."""
+    try:
+        body = exc.read(MAX_HTTP_ERROR_BYTES + 1)
+        if not isinstance(body, bytes) or len(body) > MAX_HTTP_ERROR_BYTES:
+            return "http"
+        data = _strict_json_loads(body)
+        if not isinstance(data, dict) or set(data) != {"error"}:
+            return "http"
+        message = data["error"]
+        if not isinstance(message, str):
+            return "http"
+        if exc.code == 404 and message in {
+            f"model '{model}' not found",
+            f"model '{model}' not found, try pulling it first",
+        }:
+            return "model_missing"
+        if exc.code == 400 and message in {
+            "input length exceeds maximum context length",
+            "the input length exceeds the context length",
+        }:
+            return "context_exhausted"
+        if exc.code == 500 and message == "model requires more system memory than is available":
+            return "resource_exhausted"
+    except Exception:
+        # Error bodies and their parsing exceptions are never reported.
+        pass
+    return "http"
 
 
 @dataclass(frozen=True)
@@ -182,7 +251,10 @@ class OllamaService:
         if response_format is not None:
             payload["format"] = response_format
 
-        data = self._request_json("/api/chat", payload)
+        return self._operation("chat", "/api/chat", payload, self._parse_chat)
+
+    @staticmethod
+    def _parse_chat(data):
         assistant_message = data.get("message")
         if not isinstance(assistant_message, dict):
             raise OllamaResponseError("Ollama response is missing its message.")
@@ -207,7 +279,12 @@ class OllamaService:
 
     def get_model_capabilities(self) -> frozenset[str] | None:
         """Return recognized capabilities reported for this model, or None if unknown."""
-        data = self._request_json("/api/show", {"model": self.model})
+        return self._operation(
+            "capabilities", "/api/show", {"model": self.model}, self._parse_capabilities,
+        )
+
+    @staticmethod
+    def _parse_capabilities(data):
         if "capabilities" not in data:
             return None
         capabilities = data["capabilities"]
@@ -220,13 +297,62 @@ class OllamaService:
             return None
         return recognized
 
-    def _request_json(self, path, payload):
+    def _operation(self, operation, path, payload, parse):
+        # State belongs to this invocation, not the service: callers can reuse it.
+        fields = {"operation": operation}
+        if operation == "chat":
+            _bounded_integer(fields, "context_size", payload["options"]["num_ctx"], 1_048_576)
+        try:
+            started = time.monotonic_ns()
+        except Exception:
+            started = None
+        try:
+            data = self._request_json(path, payload, fields)
+            try:
+                result = parse(data)
+            except OllamaResponseError:
+                fields["error_category"] = "invalid_response_envelope"
+                raise
+            # Generation metrics belong only to validated chat responses.
+            if operation == "chat":
+                try:
+                    for name, maximum in _METRIC_LIMITS.items():
+                        _bounded_integer(fields, name, data.get(name), maximum)
+                except Exception:
+                    pass
+        except Exception:
+            fields.setdefault("error_category", "unknown")
+            fields["outcome"] = "timeout" if fields["error_category"] == "timeout" else "failure"
+            self._emit_terminal("ollama.failed", fields, started, severity="ERROR")
+            raise
+        fields["outcome"] = "success"
+        self._emit_terminal("ollama.completed", fields, started)
+        return result
+
+    @staticmethod
+    def _emit_terminal(event_type, fields, started, severity="INFO"):
+        try:
+            if started is not None:
+                try:
+                    elapsed = (time.monotonic_ns() - started) // 1_000_000
+                    _bounded_integer(fields, "duration_ms", elapsed, 86_400_000)
+                except Exception:
+                    pass
+            log_event(event_type, "assistant", severity=severity, fields=fields)
+        except Exception:
+            # Diagnostics must not change provider results or errors.
+            pass
+
+    def _request_json(self, path, payload, fields):
         """POST bounded JSON to Ollama using this service's transport policy."""
         try:
             request_body = json.dumps(payload).encode("utf-8")
-        except (TypeError, ValueError, UnicodeEncodeError) as exc:
-            raise ValueError("Ollama request data must be valid JSON.") from exc
+        except (TypeError, ValueError, UnicodeEncodeError):
+            fields["error_category"] = "invalid_request"
+            raise ValueError("Ollama request data must be valid JSON.") from None
+        _bounded_integer(fields, "request_bytes", len(request_body), 52_428_800)
         if len(request_body) > MAX_CHAT_REQUEST_BYTES:
+            fields["error_category"] = "request_too_large"
             raise ValueError("Ollama request exceeds the maximum payload size.")
 
         request = Request(
@@ -244,28 +370,44 @@ class OllamaService:
             with open_request(request, timeout=self.timeout) as response:
                 response_body = response.read(MAX_PROVIDER_RESPONSE_BYTES + 1)
         except HTTPError as exc:
-            raise OllamaHTTPError(f"Ollama returned HTTP {exc.code}.") from exc
-        except (socket.timeout, TimeoutError) as exc:
-            raise OllamaTimeoutError("Ollama took too long to respond.") from exc
+            _bounded_integer(fields, "http_status", exc.code, 599, minimum=100)
+            try:
+                fields["error_category"] = _http_error_category(exc, self.model)
+            except Exception:
+                fields["error_category"] = "http"
+            if "http_status" in fields:
+                raise OllamaHTTPError(f"Ollama returned HTTP {exc.code}.") from None
+            raise OllamaHTTPError("Ollama returned an HTTP error.") from None
+        except (socket.timeout, TimeoutError):
+            fields["error_category"] = "timeout"
+            raise OllamaTimeoutError("Ollama took too long to respond.") from None
         except URLError as exc:
             if isinstance(exc.reason, (socket.timeout, TimeoutError)):
-                raise OllamaTimeoutError("Ollama took too long to respond.") from exc
+                fields["error_category"] = "timeout"
+                raise OllamaTimeoutError("Ollama took too long to respond.") from None
+            fields["error_category"] = "connection"
             raise OllamaConnectionError(
                 "Could not connect to Ollama. Check that Ollama is running."
-            ) from exc
-        except OSError as exc:
+            ) from None
+        except OSError:
+            fields["error_category"] = "connection"
             raise OllamaConnectionError(
                 "Could not connect to Ollama. Check that Ollama is running."
-            ) from exc
+            ) from None
 
         if not isinstance(response_body, (bytes, bytearray)):
+            fields["error_category"] = "invalid_response_envelope"
             raise OllamaResponseError("Ollama returned an unexpected response body.")
         if len(response_body) > MAX_PROVIDER_RESPONSE_BYTES:
+            fields["error_category"] = "response_too_large"
             raise OllamaResponseError("Ollama response exceeds the maximum size.")
+        _bounded_integer(fields, "response_bytes", len(response_body), 52_428_800)
         try:
-            data = json.loads(response_body.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError, AttributeError) as exc:
-            raise OllamaResponseError("Ollama returned invalid JSON.") from exc
+            data = _strict_json_loads(response_body)
+        except (ValueError, AttributeError):
+            fields["error_category"] = "invalid_provider_json"
+            raise OllamaResponseError("Ollama returned invalid JSON.") from None
         if not isinstance(data, dict):
+            fields["error_category"] = "invalid_response_envelope"
             raise OllamaResponseError("Ollama returned an unexpected response.")
         return data

@@ -1,9 +1,108 @@
 {% extends 'core/diagnostics_base.html' %}
 {% block diagnostic_content %}
-<h1>System diagnostics</h1>
-<p>Filters apply to retained structured events only. <a href="">Refresh</a></p>
-<section aria-labelledby="filter-heading">
+<header>
+  <h1>Monitoring dashboard</h1>
+  <p class="intro">Read-only, bounded monitoring snapshots and retained diagnostic events.
+    <a href="">Refresh dashboard</a></p>
+</header>
+<section class="panel" aria-labelledby="monitoring-heading">
+  <h2 id="monitoring-heading">Monitoring snapshot</h2>
+  <div class="dashboard-grid">
+    <section class="video-panel" aria-labelledby="worker-heading">
+      <h3 id="worker-heading">Worker: last recorded activity</h3>
+      {% if worker %}
+        <p><span class="state">Observation: {{ worker.availability }}</span>
+          <span class="state">Freshness: {{ worker.freshness }}</span></p>
+        {% if worker.observed_at %}
+          <p>Last matching event: <strong>{{ worker.event_type }}</strong><br>
+            Observed at <time datetime="{{ worker.observed_at }}">{{ worker.observed_at }}</time>.</p>
+        {% else %}
+          <p role="status" class="notice">No usable last-activity timestamp is available. Activity and worker state are unknown.</p>
+        {% endif %}
+        <p>Observation checked at <time datetime="{{ worker.checked_at }}">{{ worker.checked_at }}</time>.
+          Freshness becomes stale after {{ worker.stale_after_seconds }} seconds.
+          The scan examines at most {{ worker_event_limit }} newest retained Video Editor events.
+          {% if worker.availability == 'unavailable' %}Scan truncation could not be determined.
+          {% elif worker.truncated %}The scan was truncated; older activity may be omitted.{% endif %}</p>
+      {% else %}
+        <p role="status" class="notice">Worker observation is unavailable; activity and worker state are unknown.</p>
+      {% endif %}
+      <p class="muted">This reports only the last matching recorded event. It does not establish worker health,
+        liveness, presence, or that missing activity means a worker stopped. Logging may be disabled,
+        unavailable, rotated, or incomplete.</p>
+    </section>
+
+    <section class="video-panel" aria-labelledby="cohort-heading">
+      <h3 id="cohort-heading">Run and job creation cohorts</h3>
+      {% if aggregate %}
+        <p><span class="state">Snapshot: {{ aggregate.availability }}</span>
+          {% if aggregate.lookback_days %}
+            Lookback: {{ aggregate.lookback_days }} days (maximum {{ aggregate.max_lookback_days }}).
+          {% else %}
+            Lookback interval is unavailable (configuration: {{ aggregate.lookback_config }}).
+          {% endif %}</p>
+        {% if aggregate.snapshot_at %}
+          <p>Snapshot time: <time datetime="{{ aggregate.snapshot_at }}">{{ aggregate.snapshot_at }}</time>.
+            {% if aggregate.start_at %}Inclusive UTC creation window starts
+              <time datetime="{{ aggregate.start_at }}">{{ aggregate.start_at }}</time>.{% endif %}</p>
+        {% else %}
+          <p role="status" class="notice">Snapshot timestamp is unavailable; aggregate counts are not available.</p>
+        {% endif %}
+        <p>Each row is a database record's current status, grouped by its UTC creation day.
+          Runs and jobs are independent cohorts; job retries are separate jobs. These are not historical
+          transitions, exactly-once counts, or an atomic view of status changes.</p>
+        <p>At most {{ aggregate.max_rows_per_cohort }} rows are examined per cohort; the display shows at most
+          {{ snapshot_group_limit }} newest day/status groups per cohort. Duration means use only valid completed
+          start-to-completion samples and are paired with their sample size.</p>
+        <div class="dashboard-grid">
+          {% for name, cohort in cohorts %}
+              <section aria-labelledby="{{ name|lower }}-cohort-heading">
+                <h4 id="{{ name|lower }}-cohort-heading">{{ name }} cohort</h4>
+                <p><span class="state">Data: {{ cohort.availability }}</span>
+                  {% if cohort.rows_examined != None %}Rows examined: {{ cohort.rows_examined }}.{% endif %}</p>
+                {% if cohort.availability == 'incomplete' %}
+                  <p role="status" class="notice">This cohort was capped at {{ aggregate.max_rows_per_cohort }} rows.
+                    Counts and duration samples shown here may be incomplete.</p>
+                {% elif cohort.availability == 'unavailable' %}
+                  <p role="status" class="notice">This cohort is unavailable. No count is inferred.</p>
+                {% endif %}
+                {% if cohort.display_groups_omitted %}
+                  <p role="status" class="notice">{{ cohort.display_groups_omitted }} older day/status groups are not shown.</p>
+                {% endif %}
+                {% if cohort.display_groups %}
+                  <ul class="cohort-list">
+                    {% for group in cohort.display_groups %}
+                      <li class="cohort-row">
+                        <span><strong>UTC creation day</strong>{{ group.utc_day }}</span>
+                        <span><strong>Current status · record count</strong>{{ group.status }} · {{ group.count }}</span>
+                        <span><strong>Mean duration · valid sample size</strong>
+                          {% if group.mean_duration_seconds != None and group.duration_sample_size %}
+                            {{ group.mean_duration_seconds|floatformat:1 }} seconds · n={{ group.duration_sample_size }}
+                          {% else %}
+                            Unknown · n={{ group.duration_sample_size }} (no valid duration samples)
+                          {% endif %}
+                        </span>
+                      </li>
+                    {% endfor %}
+                  </ul>
+                {% elif cohort.availability == 'complete' %}
+                  <p>No matching records were found for this cohort in the stated creation window.</p>
+                {% else %}
+                  <p>No groups are available to display; counts remain unknown.</p>
+                {% endif %}
+              </section>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p role="status" class="notice">Aggregate snapshot is unavailable; no counts are inferred.</p>
+      {% endif %}
+    </section>
+  </div>
+</section>
+
+<section class="panel" aria-labelledby="filter-heading">
   <h2 id="filter-heading">Filter events</h2>
+  <p class="muted">Filters apply only to retained, sanitized structured events. Event history is bounded and may be incomplete.</p>
   <form method="get">
     {{ form.non_field_errors }}
     {% if form.offset.errors %}<p>Invalid page offset: {{ form.offset.errors }}</p>{% endif %}

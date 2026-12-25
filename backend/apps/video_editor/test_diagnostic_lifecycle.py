@@ -1,18 +1,22 @@
 """Synthetic lifecycle diagnostics; no provider, footage or persistent database."""
 import json
+import io
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import patch
 
 from django.db import transaction
-from django.test import TransactionTestCase, override_settings
+from django.core.management import call_command
+from django.test import SimpleTestCase, TransactionTestCase, override_settings
 
 from apps.core import diagnostics
 from .models import VideoJob, VideoProject, VideoRun, VideoRunPhase
@@ -216,6 +220,314 @@ class LifecycleDiagnosticTests(TransactionTestCase):
         self.assertEqual(event['exception']['class'], 'RuntimeError')
         for secret in ('SECRET', '/private/path', 'transcript', 'prompt'):
             self.assertNotIn(secret, text)
+
+    def test_worker_console_pickup_failure_and_no_idle_spam(self):
+        run = self.create()
+        output = io.StringIO()
+        with patch.object(jobs, 'log_event', diagnostics.log_event), \
+             patch.object(auto, 'suggest_filename_role', side_effect=RuntimeError('SECRET /private/path')):
+            call_command('run_video_worker', once=True, stdout=output)
+        text = output.getvalue()
+        for event in ('worker.started', 'job.claimed', 'job.started', 'job.failed', 'worker.completed'):
+            self.assertEqual(text.count(event), 1)
+        self.assertIn(f'run_id={run.pk}', text)
+        self.assertNotIn('SECRET', text)
+        self.assertNotIn('/private/path', text)
+        output = io.StringIO()
+        with patch.object(jobs, 'log_event', diagnostics.log_event):
+            call_command('run_video_worker', once=True, stdout=output)
+        self.assertEqual([line.split()[0] for line in output.getvalue().splitlines()],
+                         ['worker.started', 'worker.completed'])
+
+    def test_terminal_failure_and_worker_failure_are_safe(self):
+        class BadStream(io.StringIO):
+            def write(self, text):
+                raise OSError('secret')
+        run = self.create()
+        with patch.object(jobs, 'log_event', diagnostics.log_event):
+            call_command('run_video_worker', once=True, stdout=BadStream())
+        run.refresh_from_db()
+        self.assertEqual(run.status, VideoRun.AWAITING_DECISION)
+        output = io.StringIO()
+        with patch.object(jobs, 'log_event', diagnostics.log_event), \
+             patch('apps.video_editor.management.commands.run_video_worker.recover_interrupted_runs',
+                   side_effect=RuntimeError('secret')):
+            with self.assertRaises(RuntimeError):
+                call_command('run_video_worker', once=True, stdout=output)
+        self.assertIn('worker.failed', output.getvalue())
+        self.assertNotIn('secret', output.getvalue())
+
+    def test_provider_correlation_resets_on_exception_and_thread(self):
+        import threading
+        run = self.create()
+        job = VideoJob.objects.get(phase__run=run)
+        def execute(job_id):
+            diagnostics.log_event('ollama.completed', 'assistant', fields={'operation': 'chat'})
+            thread = threading.Thread(target=lambda: diagnostics.log_event(
+                'ollama.completed', 'assistant', fields={'operation': 'chat'}))
+            thread.start()
+            thread.join()
+            raise RuntimeError('private')
+        with patch.object(jobs, 'log_event', diagnostics.log_event), \
+             patch.object(auto, 'automated_run_job', side_effect=execute):
+            self.assertTrue(jobs.run_next_job())
+            diagnostics.log_event('ollama.completed', 'assistant', fields={'operation': 'chat'})
+        events = [json.loads(line) for line in (self.root / 'diagnostics' / 'events.jsonl').read_text().splitlines()]
+        calls = [e for e in events if e['event_type'] == 'ollama.completed']
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0]['job_id'], job.pk)
+        self.assertEqual(calls[0]['run_id'], str(run.pk))
+        self.assertEqual(calls[0]['phase_id'], job.phase_id)
+        self.assertNotIn('job_id', calls[1])
+        self.assertNotIn('job_id', calls[2])
+
+    def test_worker_console_cancellation_recovery_and_interrupt(self):
+        run = self.create()
+        job = VideoJob.objects.get(phase__run=run)
+        output = io.StringIO()
+        def recover():
+            jobs.diagnostic_event('run.recovery_started', project_id=self.project.pk, run_id=run.pk)
+            jobs.diagnostic_event('run.recovery_blocked', project_id=self.project.pk, run_id=run.pk)
+        def cancel():
+            jobs.request_job_cancellation(self.project.pk, job.pk)
+            raise KeyboardInterrupt()
+        with patch.object(jobs, 'log_event', diagnostics.log_event), \
+             patch('apps.video_editor.management.commands.run_video_worker.recover_interrupted_runs', side_effect=recover), \
+             patch('apps.video_editor.management.commands.run_video_worker.run_next_job', side_effect=cancel):
+            call_command('run_video_worker', stdout=output)
+        text = output.getvalue()
+        for event in ('run.recovery_started', 'run.recovery_blocked', 'job.cancelled', 'worker.completed'):
+            self.assertEqual(text.count(event), 1)
+        self.assertIn('outcome=cancelled', text)
+
+    def test_standalone_job_masks_outer_run_and_restores_scope(self):
+        job = VideoJob.objects.create(project=self.project, job_type=VideoJob.TRANSCRIBE)
+        def execute(job_id):
+            diagnostics.log_event('ollama.completed', 'assistant', fields={'operation': 'chat'})
+            VideoJob.objects.filter(pk=job_id).update(status=VideoJob.COMPLETED)
+        with patch.object(jobs, 'log_event', diagnostics.log_event), \
+             patch.object(jobs, 'transcribe_job', side_effect=execute), \
+             diagnostics.diagnostic_correlation(run_id=123, phase_id=456):
+            self.assertTrue(jobs.run_next_job())
+            diagnostics.log_event('ollama.completed', 'assistant', fields={'operation': 'chat'})
+        events = [json.loads(line) for line in (self.root / 'diagnostics' / 'events.jsonl').read_text().splitlines()]
+        calls = [e for e in events if e['event_type'] == 'ollama.completed']
+        self.assertEqual(calls[0]['job_id'], job.pk)
+        self.assertNotIn('run_id', calls[0])
+        self.assertNotIn('phase_id', calls[0])
+        self.assertEqual((calls[1]['run_id'], calls[1]['phase_id']), (123, 456))
+
+    def test_worker_console_reports_real_lock_blocked_recovery(self):
+        run = self.create()
+        with patch.object(auto, 'automated_run_job', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                jobs.run_next_job()
+        job = VideoJob.objects.get(phase__run=run)
+        output = io.StringIO()
+        with jobs.job_execution_guard(self.project.pk, job.pk), \
+             patch.object(jobs, 'log_event', diagnostics.log_event):
+            call_command('run_video_worker', once=True, stdout=output)
+        self.assertIn('run.recovery_started', output.getvalue())
+        self.assertIn('run.recovery_blocked', output.getvalue())
+        job.refresh_from_db()
+        self.assertEqual(job.status, VideoJob.RUNNING)
+
+
+class WorkerMaintenanceTests(SimpleTestCase):
+    def test_timer_uses_monotonic_interval_and_retries_failed_requests(self):
+        from .management.commands import run_video_worker as worker
+
+        class FakeStop:
+            now = 100
+            waits = []
+
+            def is_set(self):
+                return False
+
+            def wait(self, delay):
+                self.waits.append(delay)
+                self.now += delay
+                return len(self.waits) == 3
+
+        stop = FakeStop()
+        clock = SimpleNamespace(monotonic=lambda: stop.now)
+        with patch.object(worker, 'time', clock), \
+             patch.object(worker, 'diagnostic_retention_interval', return_value=10), \
+             patch.object(worker, 'request_diagnostic_maintenance',
+                          side_effect=[RuntimeError('secret'), False]) as request, \
+             patch.object(worker, '_report_maintenance_error') as report:
+            worker._maintenance_timer(stop)
+        self.assertEqual(stop.waits, [10, 10, 10])
+        self.assertEqual(request.call_count, 2)
+        report.assert_called_once_with()
+
+    def test_disabled_and_invalid_config_use_core_behavior_without_io(self):
+        from apps.core import diagnostic_retention as retention
+        from .management.commands import run_video_worker as worker
+
+        settings = dict(
+            DIAGNOSTICS_RETENTION_ROUTINE_HOURS=24, DIAGNOSTICS_RETENTION_WARNING_HOURS=72,
+            DIAGNOSTICS_RETENTION_CRITICAL_HOURS=168, DIAGNOSTICS_RETENTION_INTERVAL_SECONDS=60,
+            DIAGNOSTICS_RETENTION_TICK_BYTES=65536,
+        )
+        for enabled, warned in ((False, False), ('invalid', True)):
+            with self.subTest(enabled=enabled), \
+                 override_settings(DIAGNOSTICS_RETENTION_ENABLED=enabled, **settings), \
+                 patch.object(retention.d, '_terminal_warn') as warning, \
+                 patch.object(retention, 'maintain_diagnostics_tick') as tick:
+                worker._maintenance_timer(threading.Event())
+                tick.assert_not_called()
+                self.assertEqual(warning.called, warned)
+
+    def test_once_skips_retention_and_still_processes_one_poll(self):
+        from .management.commands import run_video_worker as worker
+        with patch.object(worker, 'diagnostic_event'), \
+             patch.object(worker, '_safe_terminal', return_value=nullcontext()), \
+             patch.object(worker, 'recover_interrupted_runs') as recover, \
+             patch.object(worker, 'run_next_job', return_value=False) as poll, \
+             patch.object(worker, 'diagnostic_retention_interval') as interval, \
+             patch.object(worker, 'request_diagnostic_maintenance') as request:
+            call_command('run_video_worker', once=True, stdout=io.StringIO())
+        recover.assert_called_once_with()
+        poll.assert_called_once_with()
+        interval.assert_not_called()
+        request.assert_not_called()
+
+    def test_timer_start_failure_warns_and_worker_still_polls(self):
+        from .management.commands import run_video_worker as worker
+        original_thread = threading.Thread
+        reporters = []
+
+        class BadTimer:
+            def start(self):
+                raise RuntimeError('secret /private/path')
+
+        def thread_factory(*args, **kwargs):
+            if kwargs.get('name') == 'video-diagnostic-maintenance':
+                return BadTimer()
+            thread = original_thread(*args, **kwargs)
+            reporters.append(thread)
+            return thread
+
+        with self.assertLogs(worker.__name__, level='WARNING') as logs, \
+             patch.object(worker, 'diagnostic_event') as event, \
+             patch.object(worker, '_safe_terminal', return_value=nullcontext()), \
+             patch.object(worker, 'recover_interrupted_runs') as recover, \
+             patch.object(worker, 'run_next_job', side_effect=[True, KeyboardInterrupt]) as poll, \
+             patch.object(worker.threading, 'Thread', side_effect=thread_factory):
+            call_command('run_video_worker', stdout=io.StringIO())
+            for reporter in reporters:
+                reporter.join(timeout=2)
+                self.assertFalse(reporter.is_alive())
+        self.assertEqual(logs.output, [
+            f'WARNING:{worker.__name__}:Video diagnostic maintenance scheduling failed.',
+        ])
+        self.assertEqual(recover.call_count, 2)
+        self.assertEqual(poll.call_count, 2)
+        self.assertEqual([call.args[0] for call in event.call_args_list], ['worker.started', 'worker.completed'])
+
+    def test_warning_thread_failure_uses_core_fallback_without_stopping_jobs(self):
+        from .management.commands import run_video_worker as worker
+        with patch.object(worker, 'diagnostic_event'), \
+             patch.object(worker, '_safe_terminal', return_value=nullcontext()), \
+             patch.object(worker, 'recover_interrupted_runs') as recover, \
+             patch.object(worker, 'run_next_job', side_effect=KeyboardInterrupt) as poll, \
+             patch.object(worker.threading, 'Thread', side_effect=RuntimeError('secret')), \
+             patch.object(worker, '_terminal_warn') as warning:
+            call_command('run_video_worker', stdout=io.StringIO())
+        recover.assert_called_once_with()
+        poll.assert_called_once_with()
+        warning.assert_called_once_with()
+
+    def test_blocked_warning_does_not_block_worker_polling(self):
+        from .management.commands import run_video_worker as worker
+        original_thread = threading.Thread
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        class BadTimer:
+            def start(self):
+                raise RuntimeError('secret')
+
+        def thread_factory(*args, **kwargs):
+            return BadTimer() if kwargs.get('name') == 'video-diagnostic-maintenance' else original_thread(*args, **kwargs)
+
+        def blocked_warning():
+            entered.set()
+            try:
+                release.wait(5)
+            finally:
+                finished.set()
+
+        def poll():
+            self.assertTrue(entered.wait(2))
+            raise KeyboardInterrupt()
+
+        try:
+            with patch.object(worker, 'diagnostic_event'), \
+                 patch.object(worker, '_safe_terminal', return_value=nullcontext()), \
+                 patch.object(worker, 'recover_interrupted_runs') as recover, \
+                 patch.object(worker, 'run_next_job', side_effect=poll), \
+                 patch.object(worker, '_report_maintenance_error', side_effect=blocked_warning), \
+                 patch.object(worker.threading, 'Thread', side_effect=thread_factory):
+                call_command('run_video_worker', stdout=io.StringIO())
+                self.assertFalse(finished.is_set())
+            recover.assert_called_once_with()
+        finally:
+            release.set()
+            self.assertTrue(finished.wait(2))
+
+    def test_unexpected_core_failure_warns_without_exception_text(self):
+        from .management.commands import run_video_worker as worker
+        with patch.object(worker, 'diagnostic_retention_interval', side_effect=RuntimeError('secret /private')), \
+             self.assertLogs(worker.__name__, level='WARNING') as logs:
+            worker._maintenance_timer(threading.Event())
+        self.assertEqual(logs.output, [
+            f'WARNING:{worker.__name__}:Video diagnostic maintenance scheduling failed.',
+        ])
+
+    def test_timer_runs_during_blocking_job_and_shutdown_does_not_wait_for_retention(self):
+        from .management.commands import run_video_worker as worker
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+
+        def request():
+            entered.set()
+            try:
+                release.wait(5)
+            finally:
+                finished.set()
+            return True
+
+        def poll():
+            calls.append('poll')
+            self.assertTrue(entered.wait(2))
+            raise KeyboardInterrupt()
+
+        try:
+            with patch.object(worker, 'diagnostic_event') as event, \
+                 patch.object(worker, '_safe_terminal', return_value=nullcontext()), \
+                 patch.object(worker, 'recover_interrupted_runs'), \
+                 patch.object(worker, 'run_next_job', side_effect=poll), \
+                 patch.object(worker, 'diagnostic_retention_interval', return_value=.01), \
+                 patch.object(worker, 'request_diagnostic_maintenance', side_effect=request):
+                call_command('run_video_worker', stdout=io.StringIO())
+                self.assertFalse(finished.is_set())
+            self.assertEqual(calls, ['poll'])
+            self.assertIn('worker.completed', [call.args[0] for call in event.call_args_list])
+        finally:
+            release.set()
+            self.assertTrue(finished.wait(2))
+
+    def test_worker_failure_is_still_reported_and_raised(self):
+        from .management.commands import run_video_worker as worker
+        with patch.object(worker, 'diagnostic_event') as event, \
+             patch.object(worker, '_safe_terminal', return_value=nullcontext()), \
+             patch.object(worker, 'recover_interrupted_runs', side_effect=RuntimeError('secret')), \
+             patch.object(worker, 'diagnostic_retention_interval', return_value=60), \
+             patch.object(worker, 'request_diagnostic_maintenance'):
+            with self.assertRaises(RuntimeError):
+                call_command('run_video_worker', stdout=io.StringIO())
+        self.assertEqual([call.args[0] for call in event.call_args_list], ['worker.started', 'worker.failed'])
 
 
 class ProcessDiagnosticTests(TransactionTestCase):

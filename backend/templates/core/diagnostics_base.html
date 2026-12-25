@@ -2,17 +2,45 @@
 {% block title %}Diagnostics{% endblock %}
 {% block content %}
 <style>
-  .diagnostics { overflow-wrap: anywhere; }
-  .diagnostics a { text-decoration: underline; }
-  .diagnostics :focus-visible { outline: 3px solid #facc15; outline-offset: 3px; }
+  .diagnostics { --diag-panel: #111c2e; --diag-panel-raised: #17243a; --diag-line: #40516a;
+    --diag-text: #e5edf7; --diag-muted: #bdcadd; --diag-accent: #7dd3fc;
+    color: var(--diag-text); overflow-wrap: anywhere; }
+  .diagnostics a { color: var(--diag-accent); text-decoration: underline; text-underline-offset: .18em; }
+  .diagnostics a:hover { color: #bae6fd; }
+  .diagnostics :focus-visible { outline: 3px solid #fde047; outline-offset: 3px; }
   .diagnostics section, .diagnostics nav { margin: 1.5rem 0; }
-  .diagnostics li { margin: .8rem 0; }
+  .diagnostics .intro, .diagnostics .muted, .diagnostics small { color: var(--diag-muted); line-height: 1.55; }
+  .diagnostics .panel { min-width: 0; margin: 1rem 0; padding: clamp(1rem, 3vw, 1.5rem);
+    background: var(--diag-panel); border: 1px solid var(--diag-line); border-radius: 14px; }
+  .diagnostics .panel h2 { margin-top: 0; }
+  .diagnostics .dashboard-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+  .diagnostics .dashboard-grid > * { min-width: 0; }
   .diagnostics .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 1rem; }
-  .diagnostics .field label { display: block; }
-  .diagnostics .field input, .diagnostics .field select { max-width: 100%; }
+  .diagnostics .field { min-width: 0; }
+  .diagnostics .field label { display: block; margin-bottom: .35rem; font-weight: 650; }
+  .diagnostics .field input, .diagnostics .field select { width: 100%; max-width: 100%; min-height: 2.7rem;
+    padding: .55rem .7rem; border: 1px solid #70819a; border-radius: 7px; background: #091426; color: var(--diag-text); }
+  .diagnostics button.button { min-height: 2.75rem; }
+  .diagnostics .cohort-list { display: grid; gap: .55rem; margin: 1rem 0 0; padding: 0; list-style: none; }
+  .diagnostics .cohort-row { display: grid; grid-template-columns: minmax(7rem, 1fr) minmax(5rem, .7fr) minmax(7rem, 1.5fr);
+    gap: .5rem 1rem; padding: .8rem; background: var(--diag-panel-raised); border: 1px solid var(--diag-line); border-radius: 8px; }
+  .diagnostics .cohort-row span { min-width: 0; }
+  .diagnostics .cohort-row strong { display: block; margin-bottom: .2rem; font-size: .78rem; color: var(--diag-muted); }
+  .diagnostics .state { display: inline-block; padding: .2rem .55rem; border: 1px solid #8291a8; border-radius: 999px;
+    font-size: .82rem; font-weight: 700; }
+  .diagnostics .notice { padding: .8rem 1rem; border-left: 4px solid #fbbf24; background: #292516; color: #fff2c2; }
+  .diagnostics .notice[role="status"] { margin: .75rem 0; }
+  .diagnostics li { margin: .8rem 0; }
+  .diagnostics .event-list > li { padding: .8rem 1rem; background: var(--diag-panel); border: 1px solid var(--diag-line); border-radius: 9px; }
+  .diagnostics nav { display: flex; flex-wrap: wrap; gap: 1rem; }
+  .diagnostics .video-panel { background: var(--diag-panel); border: 1px solid var(--diag-line); border-radius: 12px; padding: 1rem; }
+  @media (max-width: 680px) {
+    .diagnostics .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
+    .diagnostics .cohort-row { grid-template-columns: minmax(0, 1fr); }
+  }
 </style>
 <div class="diagnostics">
-  <p><a href="{% url 'diagnostics_system' %}">System diagnostics</a></p>
+  <nav aria-label="Diagnostics navigation"><a href="{% url 'diagnostics_system' %}">System diagnostics dashboard</a></nav>
   {% block diagnostic_content %}{% endblock %}
 </div>
 {% endblock %}

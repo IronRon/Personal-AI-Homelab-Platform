@@ -131,6 +131,11 @@ class GuidedRunUITests(TestCase):
         self.assertContains(response, 'Role for gameplay-camera.mp4')
         self.assertNotContains(response, 'Role for gameplay.mp4')
         self.assertContains(response, 'Refresh status')
+        self.assertContains(response, 'guided-status.js')
+        self.assertContains(response, 'data-status-url=')
+        self.assertContains(response, 'id="guided-decision"')
+        self.assertContains(response, f'name="revision" value="{run.revision}"')
+        self.assertContains(response, 'name="csrfmiddlewaretoken"')
         decision_url = self.url('video_guided_decision', run)
         self.assertEqual(self.client.get(decision_url).status_code, 405)
         response = self.client.post(decision_url, {'revision': run.revision - 1, 'role_1': 'facecam'})
@@ -237,6 +242,17 @@ class GuidedRunUITests(TestCase):
             response = self.client.get(self.url('video_guided_runs'))
         self.assertEqual(response.status_code, 503)
         self.assertNotContains(response, '/private/secret', status_code=503)
+
+    def test_terminal_pages_keep_manual_refresh_without_polling(self):
+        run = self.create([self.source('gameplay.mp4')])
+        for state in (VideoRun.COMPLETED, VideoRun.FAILED, VideoRun.CANCELLED):
+            with self.subTest(state=state):
+                VideoRun.objects.filter(pk=run.pk).update(status=state)
+                response = self.client.get(self.url('video_guided_run', run))
+                self.assertContains(response, 'Refresh status')
+                self.assertNotContains(response, 'guided-status.js')
+                self.assertNotContains(response, 'data-status-url=')
+                self.assertNotContains(response, 'id="guided-cancel"')
 
     def test_tracks_revision_and_download_integrity(self):
         run = self.completed_run()

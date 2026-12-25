@@ -1,17 +1,19 @@
-<section aria-labelledby="events-heading">
+<section class="panel" aria-labelledby="events-heading">
   <h2 id="events-heading">Diagnostic timeline</h2>
-  <p>Newest first. This is a bounded, shifting snapshot; refresh manually. Older events may have expired or rotated, and pages may shift as events arrive.</p>
+  <p class="muted">Newest first; at most {{ page_size }} retained events per page. This is a bounded, shifting snapshot; refresh manually. Older events may have expired or rotated, and pages may shift as events arrive.</p>
   {% if result.unavailable %}
-    <p role="status">Diagnostic events are unavailable; event status is unknown.</p>
+    <p role="status" class="notice">Diagnostic events are unavailable; event status is unknown.</p>
   {% else %}
-    {% if result.truncated %}<p role="status">The scan was truncated; older events may be omitted.</p>{% endif %}
-    <ol>
+    {% if result.truncated %}<p role="status" class="notice">The scan was truncated; older events may be omitted.</p>{% endif %}
+    <ol class="event-list">
       {% for event in result.events %}
         <li>
           <strong>{{ event.event_type }}</strong> — {{ event.severity }} — {{ event.component }}
-          <br><time>{{ event.timestamp }}</time>
+          <br><time datetime="{{ event.timestamp }}">{{ event.timestamp }}</time>
           {% if event.project_id %}<br>Project ID: {{ event.project_id }}{% endif %}
-          {% if event.run_id %}<br>Run ID: {{ event.run_id }}{% endif %}
+          {% if event.run_id %}<br>Run ID: {{ event.run_id }}
+            {% if event.run_detail_url %} — <a href="{{ event.run_detail_url }}">Open run details</a>{% endif %}
+          {% endif %}
           {% if event.phase_id %}<br>Phase ID: {{ event.phase_id }}{% endif %}
           {% if event.job_id %}<br>Job ID: {{ event.job_id }}{% endif %}
           {% if event.request_id %}<br>Request ID: {{ event.request_id }}{% endif %}

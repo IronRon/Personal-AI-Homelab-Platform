@@ -1,23 +1,28 @@
 {% extends 'core/diagnostics_base.html' %}
 {% block diagnostic_content %}
-<h1>Run diagnostics</h1>
-<p><a href="">Refresh</a></p>
-<section aria-labelledby="run-heading">
+<header>
+  <h1>Run diagnostics</h1>
+  <p class="intro"><a href="{% url 'diagnostics_system' %}">Back to monitoring dashboard</a> · <a href="">Refresh run details</a></p>
+</header>
+<section class="panel" aria-labelledby="run-heading">
   <h2 id="run-heading">Run metadata</h2>
-  <p>Run ID: {{ run.id }}<br>Project ID: {{ run.project_id }}<br>State: {{ run.status }}<br>Revision: {{ run.revision }}
-    <br>Created: {{ run.created_at|default:'unknown' }}<br>Started: {{ run.started_at|default:'unknown' }}<br>Completed: {{ run.completed_at|default:'unknown' }}</p>
+  <p>Run ID: {{ run.id }}<br>Project ID: {{ run.project_id }}<br>Current state: <span class="state">{{ run.status }}</span><br>Revision: {{ run.revision }}
+    <br>Created: {% if run.created_at %}<time datetime="{{ run.created_at }}">{{ run.created_at }}</time>{% else %}unknown{% endif %}
+    <br>Started: {% if run.started_at %}<time datetime="{{ run.started_at }}">{{ run.started_at }}</time>{% else %}unknown{% endif %}
+    <br>Completed: {% if run.completed_at %}<time datetime="{{ run.completed_at }}">{{ run.completed_at }}</time>{% else %}unknown{% endif %}</p>
   <h3>Phases</h3>
-  {% if phases_truncated %}<p>Phase metadata was truncated.</p>{% endif %}
+  {% if phases_truncated %}<p role="status" class="notice">Phase metadata was truncated at the display limit.</p>{% endif %}
   <ol>{% for phase in phases %}
     <li>Phase {{ phase.id }}: {{ phase.name }} — {{ phase.status }}, revision {{ phase.revision }}.
-      Started: {{ phase.started_at|default:'unknown' }}; completed: {{ phase.completed_at|default:'unknown' }}.</li>
+      Started: {% if phase.started_at %}<time datetime="{{ phase.started_at }}">{{ phase.started_at }}</time>{% else %}unknown{% endif %};
+      completed: {% if phase.completed_at %}<time datetime="{{ phase.completed_at }}">{{ phase.completed_at }}</time>{% else %}unknown{% endif %}.</li>
   {% empty %}<li>No phase metadata available; status is unknown.</li>{% endfor %}</ol>
-  <p>Stored state alone cannot establish why a worker stopped or whether a computer shut down.</p>
+  <p class="muted">Stored state alone cannot establish why a worker stopped or whether a computer shut down.</p>
   <form method="post" action="{% url 'diagnostics_export' run.id %}">
     {% csrf_token %}<button class="button" type="submit">Download sanitized ZIP</button>
   </form>
-  <p>The export contains bounded metadata and retained events; source paths and exception frames are excluded.</p>
+  <p class="muted">The export contains bounded metadata and retained events; source paths and exception frames are excluded.</p>
 </section>
-{% if form.errors %}<p role="alert">Invalid page offset.</p>{% endif %}
+{% if form.errors %}<p role="alert" class="notice">Invalid page offset.</p>{% endif %}
 {% if result %}{% include 'core/diagnostics_events.html' %}{% endif %}
 {% endblock %}

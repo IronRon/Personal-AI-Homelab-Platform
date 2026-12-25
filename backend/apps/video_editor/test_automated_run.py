@@ -260,13 +260,26 @@ class AutomatedRunTests(TestCase):
     def test_vision_completion_preflight_fails_before_expensive_analysis(self):
         run = self.prepared()
         with patch.object(FakeVision, 'capabilities', frozenset({'completion'})), \
-             patch.object(auto, '_analyze') as analysis:
+             patch.object(auto, '_analyze') as analysis, \
+             patch.object(jobs, 'log_event') as event, \
+             self.captureOnCommitCallbacks(execute=True):
             self.work()
         analysis.assert_not_called()
         self.assertEqual(self.fresh(run).status, VideoRun.AWAITING_DECISION)
         self.assertIn('completion and vision', run.safe_error)
         self.assertEqual(run.phases.get(name='preflight').status, VideoRunPhase.FAILED)
         self.assertFalse(auto._active(run).exists())
+        failed = [call.kwargs for call in event.call_args_list if call.args[0] == 'job.failed']
+        self.assertEqual(failed[0]['fields'], {'error_category': 'unsupported_capability'})
+
+    def test_unknown_capabilities_are_not_classified_as_unsupported(self):
+        run = self.prepared()
+        with patch.object(FakeVision, 'capabilities', None), \
+             patch.object(jobs, 'log_event') as event, self.captureOnCommitCallbacks(execute=True):
+            self.work()
+        failed = [call.kwargs for call in event.call_args_list if call.args[0] == 'job.failed']
+        self.assertIsNone(failed[0]['fields'])
+        self.assertEqual(self.fresh(run).status, VideoRun.AWAITING_DECISION)
 
     def test_no_audio_visual_evidence_can_complete_without_mutating_editor(self):
         run = self.prepared()
@@ -336,6 +349,26 @@ class AutomatedRunTests(TestCase):
         self.assertEqual(self.fresh(run).clip_snapshot, [])
         self.assertEqual(run.phases.get(name='draft').status, VideoRunPhase.FAILED)
         self.assertFalse(VideoJob.objects.filter(job_type=VideoJob.RENDER).exists())
+
+    def test_model_validation_categories_do_not_emit_provider_failure(self):
+        for index, (content, category) in enumerate((
+            ('{ private invalid', 'invalid_model_json'),
+            ('{"suggestions": "private"}', 'plan_validation'),
+        )):
+            with self.subTest(category=category):
+                run = self.create([self.source(f'gameplay-{index}.mp4')], key=f'category-{index}')
+                self.work(2)
+                self.work(2)
+                with patch.object(FakeVision, 'chat_messages', return_value=OllamaChatResponse(content)), \
+                     patch.object(jobs, 'log_event') as event, \
+                     self.captureOnCommitCallbacks(execute=True):
+                    self.work()
+                calls = [(call.args[0], call.kwargs) for call in event.call_args_list]
+                failures = [data for name, data in calls if name == 'job.failed']
+                self.assertEqual(len(failures), 1)
+                self.assertEqual(failures[0]['fields'], {'error_category': category})
+                self.assertNotIn('ollama.failed', [name for name, _ in calls])
+                self.assertNotIn('private', str(self.fresh(run).safe_error))
 
     def test_plan_rejects_ranges_order_unknown_keys_and_bad_numbers(self):
         run = self.prepared([self.source(), self.source('gameplay-second.mp4', b'second')])

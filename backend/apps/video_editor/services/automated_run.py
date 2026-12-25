@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shutil
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 
@@ -50,6 +51,22 @@ MILLISECOND = Decimal('.001')
 
 class AutoRunError(ValueError):
     """Only application-authored, safe messages may use this exception."""
+
+
+class ModelValidationError(AutoRunError):
+    """Application-authored error with a proven, allowlisted classification."""
+
+    def __init__(self, message, category):
+        super().__init__(message)
+        self.category = category
+
+
+@contextmanager
+def _model_plan_validation():
+    try:
+        yield
+    except AutoRunError as exc:
+        raise ModelValidationError(str(exc), 'plan_validation') from exc
 
 
 def _require(value, message):
@@ -1359,22 +1376,25 @@ def _draft(run, job, service, check):
             try:
                 value = json.loads(response.content)
             except (ValueError, RecursionError) as exc:
-                raise AutoRunError('The model did not return valid structured suggestions.') from exc
-            _require(isinstance(value, dict) and set(value) == {'suggestions'} and
-                     isinstance(value['suggestions'], list), 'The model returned an invalid suggestion envelope.')
-            for clip in value['suggestions']:
-                _require(isinstance(clip, dict),
-                         'The model returned an invalid clip suggestion.')
-                # Reject an explicitly conflicting source ID, but don't require
-                # the model to reproduce an internal database ID.
-                _require('source_asset_id' not in clip or clip['source_asset_id'] == game_id,
-                         'The model used a source other than the requested gameplay source.')
-                clip['source_asset_id'] = game_id
-                _require(type(clip.get('start_seconds')) in (int, float) and
-                         type(clip.get('end_seconds')) in (int, float),
-                         'Model timestamps must be JSON numbers.')
-                left = _number(clip.get('start_seconds'), start, end)
-                _number(clip.get('end_seconds'), left, end)
+                raise ModelValidationError(
+                    'The model did not return valid structured suggestions.', 'invalid_model_json',
+                ) from exc
+            with _model_plan_validation():
+                _require(isinstance(value, dict) and set(value) == {'suggestions'} and
+                         isinstance(value['suggestions'], list), 'The model returned an invalid suggestion envelope.')
+                for clip in value['suggestions']:
+                    _require(isinstance(clip, dict),
+                             'The model returned an invalid clip suggestion.')
+                    # Reject an explicitly conflicting source ID, but don't require
+                    # the model to reproduce an internal database ID.
+                    _require('source_asset_id' not in clip or clip['source_asset_id'] == game_id,
+                             'The model used a source other than the requested gameplay source.')
+                    clip['source_asset_id'] = game_id
+                    _require(type(clip.get('start_seconds')) in (int, float) and
+                             type(clip.get('end_seconds')) in (int, float),
+                             'Model timestamps must be JSON numbers.')
+                    left = _number(clip.get('start_seconds'), start, end)
+                    _number(clip.get('end_seconds'), left, end)
             plan.extend(value['suggestions'])
             if plan:
                 validate_run_plan(run, plan)
@@ -1433,11 +1453,25 @@ def _finish_job(job, message):
 
 
 def _provider(run):
+    capabilities = None
     try:
         service = OllamaService(local_only=True, model=run.request['model'])
-        validate_model_capabilities(service, True)
+        # Capture the one existing capability result without another provider call.
+        class CapabilityResult:
+            def get_model_capabilities(self):
+                nonlocal capabilities
+                capabilities = service.get_model_capabilities()
+                return capabilities
+        validate_model_capabilities(CapabilityResult(), True)
         return service
     except Exception as exc:
+        if isinstance(capabilities, (set, frozenset)) and (
+            'completion' not in capabilities or 'vision' not in capabilities
+        ):
+            raise ModelValidationError(
+                'This automatic flow requires reachable local Ollama with completion and vision capabilities. Check the configured model and retry.',
+                'unsupported_capability',
+            ) from exc
         raise AutoRunError('This automatic flow requires reachable local Ollama with completion and vision capabilities. Check the configured model and retry.') from exc
 
 
@@ -1605,7 +1639,13 @@ def automated_run_job(job_id):
                     status=VideoJob.FAILED, message='Automated phase failed.', error_message=safe, completed_at=timezone.now(),
                 )
                 if job_failed:
-                    jobs.diagnostic_event('job.failed', **jobs._job_ids(job), exception=exc, severity='ERROR')
+                    fields = None
+                    if isinstance(exc, ModelValidationError) and exc.category in {
+                        'invalid_model_json', 'plan_validation', 'unsupported_capability',
+                    }:
+                        fields = {'error_category': exc.category}
+                    jobs.diagnostic_event('job.failed', **jobs._job_ids(job), fields=fields,
+                                          exception=exc, severity='ERROR')
         if check():
             raise jobs.JobCancellationAcknowledged()
     finally:

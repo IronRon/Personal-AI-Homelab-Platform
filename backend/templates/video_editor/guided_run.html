@@ -8,7 +8,7 @@
   <h1>Guided run</h1>
   {% if user.is_authenticated and user.is_active and user.is_superuser %}<p><a href="{% url 'diagnostics_run' status.id %}">Run diagnostics</a></p>{% endif %}
   <p>The local worker must be running: <code>python manage.py run_video_worker</code>. Ollama needs a local model with completion and vision. If a phase fails, check model availability, local transcription, FFmpeg and storage before retrying.</p>
-  <section class="video-panel" id="guided-status"{% if status.status == 'queued' or status.status == 'running' %} data-status-url="{% url 'video_guided_run_status' project.pk status.id %}" data-state="{{ status.status }}"{% endif %}>
+  <section class="video-panel" id="guided-status"{% if status.status != 'completed' and status.status != 'failed' and status.status != 'cancelled' %} data-status-url="{% url 'video_guided_run_status' project.pk status.id %}" data-state="{{ status.status }}"{% endif %}>
     <h2>Status</h2>
     <p id="guided-status-text">{{ status.status|title }} — {{ status.message }}</p>
     <p id="guided-status-live" aria-live="polite" aria-atomic="true"></p>
@@ -16,14 +16,16 @@
     <progress id="guided-progress" max="100"{% if status.progress != None %} value="{{ status.progress }}"{% endif %}></progress>
     <span id="guided-progress-label">{% if status.progress != None %}{{ status.progress }}%{% else %}Progress not available{% endif %}</span>
     <p><a href="{% url 'video_guided_run' project.pk status.id %}">Refresh status</a></p>
-    {% if status.error %}<p class="video-error">{{ status.error }}</p>{% endif %}
-    {% if status.warnings %}<h3>Warnings</h3><ul>{% for warning in status.warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}
+    <p id="guided-status-error" class="video-error"{% if not status.error %} hidden{% endif %}>{{ status.error }}</p>
+    <div id="guided-warnings"{% if not status.warnings %} hidden{% endif %}><h3>Warnings</h3><ul id="guided-warnings-list">{% for warning in status.warnings %}<li>{{ warning }}</li>{% endfor %}</ul></div>
     <h3>Phases</h3>
-    <ol>{% for phase in status.phases %}<li>{{ phase.name|title }} — {{ phase.status|title }}{% if phase.message %}: {{ phase.message }}{% endif %}{% if phase.error %}: {{ phase.error }}{% endif %}</li>{% endfor %}</ol>
-    {% if status.flags.can_cancel %}<form method="post" action="{% url 'video_guided_action' project.pk status.id 'cancel' %}">{% csrf_token %}<input type="hidden" name="revision" value="{{ status.revision }}"><button class="button secondary" type="submit">Cancel run</button></form>{% endif %}
-    {% if status.flags.can_retry %}<form method="post" action="{% url 'video_guided_action' project.pk status.id 'retry' %}">{% csrf_token %}<input type="hidden" name="revision" value="{{ status.revision }}"><button class="button" type="submit">Retry with background validation</button></form>{% endif %}
-    {% if status.status == 'completed' and status.flags.has_recorded_output %}<p><a class="button" href="{% url 'video_guided_download' project.pk status.id %}">Verify and download MP4</a></p><p>The download checks the saved file and checksum first.</p>{% endif %}
-    {% if status.flags.can_edit_tracks %}<p><a class="button secondary" href="{% url 'video_guided_tracks' project.pk status.id %}">View tracks and render a revision</a></p>{% endif %}
+    <ol id="guided-phases">{% for phase in status.phases %}<li>{{ phase.name|title }} — {{ phase.status|title }}{% if phase.message %}: {{ phase.message }}{% endif %}{% if phase.error %}: {{ phase.error }}{% endif %}</li>{% endfor %}</ol>
+    <p id="guided-controls-notice" hidden>Run controls have changed. Existing forms keep their original revision and may conflict. <a href="{% url 'video_guided_run' project.pk status.id %}">Open current run controls</a>.</p>
+    <p id="guided-decision-notice" hidden>The decision state has changed. Existing choices are not replaced. <a href="{% url 'video_guided_run' project.pk status.id %}">Open the current decision form or run page</a>.</p>
+    {% if status.flags.can_cancel %}<form id="guided-cancel" method="post" action="{% url 'video_guided_action' project.pk status.id 'cancel' %}">{% csrf_token %}<input type="hidden" name="revision" value="{{ status.revision }}"><button class="button secondary" type="submit">Cancel run</button></form>{% endif %}
+    {% if status.flags.can_retry %}<form id="guided-retry" method="post" action="{% url 'video_guided_action' project.pk status.id 'retry' %}">{% csrf_token %}<input type="hidden" name="revision" value="{{ status.revision }}"><button class="button" type="submit">Retry with background validation</button></form>{% endif %}
+    <div id="guided-download"{% if status.status != 'completed' or not status.flags.has_recorded_output %} hidden{% endif %}><p><a class="button" href="{% url 'video_guided_download' project.pk status.id %}">Verify and download MP4</a></p><p>The download checks the saved file and checksum first.</p></div>
+    <p id="guided-tracks"{% if not status.flags.can_edit_tracks %} hidden{% endif %}><a class="button secondary" href="{% url 'video_guided_tracks' project.pk status.id %}">View tracks and render a revision</a></p>
   </section>
   {% include 'video_editor/guided_errors.html' %}
   {% if form and details %}
@@ -55,5 +57,5 @@
   </section>
   {% elif details %}<section class="video-panel"><h2>{{ details.prompt }}</h2></section>{% endif %}
 </div>
-{% if status.status == 'queued' or status.status == 'running' %}<script src="{% static 'video_editor/guided-status.js' %}" defer></script>{% endif %}
+{% if status.status != 'completed' and status.status != 'failed' and status.status != 'cancelled' %}<script src="{% static 'video_editor/guided-status.js' %}" defer></script>{% endif %}
 {% endblock %}
