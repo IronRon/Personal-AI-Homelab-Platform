@@ -1,7 +1,7 @@
 ---
 name: swarm-food
 description: Food-domain specialist for catalogue, nutrition, consumption, meal preparation, purchases, and cost history. Analyze first; implement only explicitly approved, assigned Food changes.
-tools: [read, search, edit, execute]
+tools: ["*"]
 user-invocable: true
 ---
 

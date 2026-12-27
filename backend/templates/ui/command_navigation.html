@@ -1,0 +1,20 @@
+{% url 'home' as home_url %}
+{% url 'food_today' as food_url %}
+{% url 'video_project_list' as video_url %}
+{% url 'assistant_chat' as assistant_url %}
+{% url 'diagnostics_system' as diagnostics_url %}
+<aside class="platform-sidebar">
+  <a class="platform-brand" href="{{ home_url }}">Personal AI <small>Homelab platform</small></a>
+  <details class="platform-disclosure" id="platform-disclosure" open>
+    <summary>Navigation</summary>
+    <nav class="command-navigation" aria-label="Main navigation">
+      <a href="{{ home_url }}"{% if request.path == home_url %} aria-current="page"{% endif %}>Home</a>
+      <a href="{{ food_url }}"{% if request.path == food_url %} aria-current="page"{% elif request.path|slice:":6" == "/food/" %} aria-current="location"{% endif %}>Food</a>
+      <a href="{{ video_url }}"{% if request.path == video_url %} aria-current="page"{% elif request.path|slice:":7" == "/video/" %} aria-current="location"{% endif %}>Video Editor</a>
+      <a href="{{ assistant_url }}"{% if request.path == assistant_url %} aria-current="page"{% elif request.path|slice:":11" == "/assistant/" %} aria-current="location"{% endif %}>AI Assistant</a>
+      {% if user.is_authenticated and user.is_active and user.is_superuser %}
+      <a href="{{ diagnostics_url }}"{% if request.path == diagnostics_url %} aria-current="page"{% elif request.path|slice:":13" == "/diagnostics/" %} aria-current="location"{% endif %}>Diagnostics</a>
+      {% endif %}
+    </nav>
+  </details>
+</aside>

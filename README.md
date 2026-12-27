@@ -4,7 +4,7 @@ A local-first, modular platform for personal applications, information, automati
 
 The platform is intended to remain useful without AI. AI will provide natural-language interaction, analysis, recommendations, planning, and controlled tool execution on top of ordinary deterministic application features.
 
-> **Status:** Early development; Food and the first deterministic Video Editor workflow are implemented
+> **Status:** Early development; Food, the first AI Assistant slice, and the first deterministic Video Editor workflow are implemented
 >
 > The wider architecture and technology choices remain provisional. See [docs/project-design.md](docs/project-design.md) and [docs/modules/food-design.md](docs/modules/food-design.md) for current design and implementation status.
 
@@ -75,7 +75,7 @@ The project is intended to grow through useful vertical slices:
 3. Add Finance imports and read-only analysis.
 4. Introduce the common job model and a worker for long-running tasks.
 5. Deliver a deterministic video milestone: verify local clips, concatenate or transcode them, report progress, and record the output artifact.
-6. Add controlled AI tools and provider abstraction around real workflows.
+6. Extend the Ollama-backed Assistant with controlled tools around real workflows; a provider-agnostic abstraction and optional cloud providers remain future decisions.
 7. Expand into Fitness, richer media workflows, scheduling, and other modules only when useful.
 
 ## Design principles
@@ -114,6 +114,8 @@ The wider design document includes a provisional target structure for future app
 ## Current status
 
 The Django control plane contains Core, Food, Assistant and a Video Editor. Video supports copied local recordings, per-gameplay facecam pairing, editable and reorderable timestamp clips, queued FFmpeg rendering with optional effects/transitions, transcription, frames and audio cues. Optional Ollama drafting supports review or explicit per-request auto-approval; guided Create performs bounded local analysis and renders only after explicit per-run authorization. A separate synthetic demo needs no model. Two additional, optional local graphics adapters render a fixed Remotion intro and HyperFrames outro; they require separate Node/browser setup and are not needed for FFmpeg-only editing. Earlier implementation-supplied results recorded on 2026-12-22 reported 304 Video tests passed, 56 focused renderer tests passed, and a passing Django system check; a 2026-12-16 Video/Assistant run reported 182 passed, 0 skipped. These historical code-level reports were not rerun for this documentation update and do not verify live footage, actual renderer output, Windows behavior, or a real Ollama/Qwen model. The guided run page polls a bounded, project-scoped status endpoint while queued/running; the legacy editor job list updates on refresh. Server-side status tests do not verify actual browser interaction; manual keyboard, screen-reader and narrow-browser checks remain unverified. Timeline playback remains deferred. See the [Video design](docs/modules/video-editor-design.md) and [graphics setup](graphics/README.md) for boundaries and verification status. Accounting, receipt imports, inventory, and other personal modules remain future work.
+
+The Assistant now provides Ollama-backed session chat, dynamically discovered installed-model names, locally shared editable profiles, and permission-gated Food tools with a separate confirmation step for writes. Model installation is not proof of loaded state or behavior, and the Assistant currently supports Ollama rather than discovering or selecting among provider types. Its configured endpoint is not restricted to loopback, so local-only use depends on trusted endpoint/network configuration. Recent chat history is session-bound; persistent conversations, long-term memory and model benchmarking remain deferred. Final isolated validation passed 751 tests plus Django, migration-drift and diff checks. Fake-provider browser checks verified delayed profile deletion and superseded responses at 1440×1000 desktop and 390×844 mobile without overflow or browser errors; earlier UI/profile/thinking/Food-permission checks covered widths 390, 800 and 1440. No real database or real Ollama/inference was used; zoom and assistive-technology testing remain unverified. See [Assistant status and design](docs/project-design.md).
 
 ## Food MVP Showcase
 
@@ -275,6 +277,8 @@ cd backend
 python manage.py migrate
 python manage.py runserver 127.0.0.1:8000
 ```
+
+For Assistant setup, configure `OLLAMA_BASE_URL` for the Ollama endpoint you intend to use, start that service, and open `/assistant/`. **Refresh models** queries Ollama for its installed-model list; loaded state remains unknown. The Assistant neither enforces loopback-only URLs nor bypasses proxies or refuses redirects, so a local-only setup must use a trusted local endpoint and network. The Assistant profile schema migration, [0001_initial.py](backend/apps/assistant/migrations/0001_initial.py), has been created but has not yet been applied to the development database; apply the normal migrations above before using shared saved profiles. This documentation update did not migrate the database.
 
 ### Centralized diagnostics setup and recovery
 

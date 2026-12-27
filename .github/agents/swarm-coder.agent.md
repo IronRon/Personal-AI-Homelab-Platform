@@ -1,7 +1,7 @@
 ---
 name: swarm-coder
 description: Implement explicitly approved, bounded changes using existing Django architecture. Own Core, shared configuration, or integration work when assigned; preserve unrelated changes.
-tools: [read, search, edit, execute]
+tools: ["*"]
 user-invocable: true
 ---
 

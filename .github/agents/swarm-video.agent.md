@@ -1,7 +1,7 @@
 ---
 name: swarm-video
 description: Video-domain specialist for local imports, clip editing, FFmpeg jobs, transcription, frames, audio cues, and reviewable drafts. Preserve originals and keep AI optional.
-tools: [read, search, edit, execute]
+tools: ["*"]
 user-invocable: true
 ---
 

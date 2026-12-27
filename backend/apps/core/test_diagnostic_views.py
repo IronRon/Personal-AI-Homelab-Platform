@@ -1,8 +1,11 @@
 import io
 import json
+import re
 import tempfile
 from datetime import date, timedelta
+from html import unescape
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -122,6 +125,157 @@ class DiagnosticViewsTests(TestCase):
                 self.assert_private(response)
             aggregate.assert_called_once_with()
             worker.assert_called_once_with()
+
+    def test_overview_navigation_and_invalid_filter_targets(self):
+        self.client.force_login(self.admin)
+        response = self.client.get(self.urls[0])
+        self.assertContains(response, '<body class="diag-overview">')
+        self.assertContains(response, 'href="#main-content"')
+        self.assertContains(response, 'id="main-content" tabindex="-1"')
+        self.assertContains(response, 'href="#filter-heading"')
+        self.assertContains(response, 'href="#events-heading"')
+        self.assertContains(response, 'id="events-heading"')
+        self.assertContains(response, f'href="{reverse("diagnostics_system")}" aria-current="page"')
+        for route in ('food_today', 'video_project_list', 'assistant_chat'):
+            self.assertContains(response, f'href="{reverse(route)}"')
+
+        invalid = self.client.get(self.urls[0], {'component': 'bad'})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertContains(invalid, 'href="#filter-heading"', status_code=400)
+        self.assertContains(invalid, 'workspace--no-results', status_code=400)
+        self.assertNotContains(invalid, 'href="#events-heading"', status_code=400)
+        self.assertNotContains(invalid, 'id="events-heading"', status_code=400)
+
+    def test_overview_run_and_home_share_navigation(self):
+        self.client.force_login(self.admin)
+        run = self.client.get(self.urls[1])
+        self.assertContains(run, 'aria-label="Main navigation"', count=1)
+        self.assertContains(run, f'href="{self.urls[0]}" aria-current="location"')
+        self.assertContains(run, f'action="{self.urls[2]}"')
+        self.assertContains(run, 'name="csrfmiddlewaretoken"')
+        self.assertNotContains(run, 'class="diag-overview"')
+        home = self.client.get('/')
+        self.assertContains(home, 'class="platform-header"')
+        self.assertContains(home, 'aria-label="Main navigation"', count=1)
+        self.assertNotContains(home, 'class="diag-overview"')
+
+    def test_shared_navigation_destinations_on_both_shells(self):
+        self.client.force_login(self.admin)
+        destinations = []
+        for url in self.urls[:2]:
+            response = self.client.get(url)
+            html = response.content.decode()
+            self.assertEqual(html.count('aria-label="Main navigation"'), 1)
+            self.assertEqual(html.count('class="skip-link"'), 1)
+            self.assertEqual(html.count('<main '), 1)
+            self.assertIn('id="main-content" tabindex="-1"', html)
+            nav = html.split('<nav class="command-navigation', 1)[1].split('</nav>', 1)[0]
+            destinations.append(re.findall(r'<a href="([^"]+)"', nav))
+        self.assertEqual(destinations[0], destinations[1])
+        self.assertEqual(destinations[0], [
+            '/', reverse('food_today'), reverse('video_project_list'),
+            reverse('assistant_chat'), self.urls[0],
+        ])
+
+    def test_event_context_and_native_disclosure_on_both_pages(self):
+        self.client.force_login(self.admin)
+        request_id = str(uuid4())
+        event = {
+            'event_type': 'run.failed', 'severity': 'ERROR', 'component': 'worker',
+            'timestamp': '2026-01-01T12:34:56+00:00',
+            'project_id': str(self.project.pk), 'run_id': str(self.run.pk),
+            'phase_id': str(self.phase.pk), 'job_id': 123, 'request_id': request_id,
+            'fields': {'error_category': 'unknown', 'outcome': 'failure',
+                       'status': 'failed', 'http_status': 500, 'attempt': 0},
+            'exception': {'class': 'ValueError', 'frames': [
+                {'file': 'apps/core/views.py', 'line': 17, 'function': 'home'}]},
+        }
+        for url in self.urls[:2]:
+            # The overview adds a link to the returned DTO in place.
+            result = {'events': [dict(event)], 'unavailable': False,
+                      'truncated': False, 'next_offset': None}
+            with self.subTest(url=url), patch.object(diagnostic_views, 'read_events', return_value=result):
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, 200)
+                timeline = response.content.decode().split('<ol class="event-list">', 1)[1].split('</ol>', 1)[0]
+                visible, disclosure = timeline.split('<details class="event-details">', 1)
+                for text in ('run.failed', 'Severity: ERROR', 'Component: worker',
+                             '2026-01-01T12:34:56+00:00', 'Exception class: ValueError',
+                             'Error category: unknown', 'Outcome: failure', 'Status: failed',
+                             'HTTP status: 500'):
+                    self.assertIn(text, visible)
+                self.assertIn('<summary>Event details', disclosure)
+                self.assertIn('for event 1: run.failed at', disclosure)
+                for text in (f'Project ID: {self.project.pk}', f'Run ID: {self.run.pk}',
+                             f'Phase ID: {self.phase.pk}', 'Job ID: 123',
+                             f'Request ID: {request_id}', 'error_category: unknown',
+                             'outcome: failure', 'status: failed', 'http_status: 500',
+                             'attempt: 0', 'Exception class: ValueError',
+                             'Sanitized frame: apps/core/views.py:17 (home)'):
+                    self.assertIn(text, disclosure)
+                if url == self.urls[0]:
+                    self.assertIn(f'href="{self.urls[1]}"', visible)
+                    self.assertIn('Open run details<span class="visually-hidden">', visible)
+
+    def test_http_status_only_context_on_both_pages(self):
+        self.client.force_login(self.admin)
+        for url in self.urls[:2]:
+            for status in (403, 500):
+                event = {
+                    'event_type': 'request.failed', 'severity': 'ERROR', 'component': 'core',
+                    'timestamp': '2026-01-01T12:34:56+00:00',
+                    'run_id': str(self.run.pk), 'fields': {'http_status': status},
+                }
+                result = {'events': [event], 'unavailable': False,
+                          'truncated': False, 'next_offset': None}
+                with self.subTest(url=url, status=status), \
+                     patch.object(diagnostic_views, 'read_events', return_value=result):
+                    response = self.client.get(url)
+                    self.assertEqual(response.status_code, 200)
+                    timeline = response.content.decode().split('<ol class="event-list">', 1)[1].split('</ol>', 1)[0]
+                    visible, disclosure = timeline.split('<details class="event-details">', 1)
+                    self.assertIn(f'HTTP status: {status}', visible)
+                    self.assertIn(f'http_status: {status}', disclosure)
+
+    def test_exception_only_event_has_closed_details(self):
+        self.client.force_login(self.admin)
+        event = {
+            'event_type': 'request.failed', 'severity': 'ERROR', 'component': 'core',
+            'timestamp': '2026-01-01T12:34:56+00:00',
+            'exception': {'class': 'ValueError', 'frames': []},
+        }
+        result = {'events': [event], 'unavailable': False,
+                  'truncated': False, 'next_offset': None}
+        with patch.object(diagnostic_views, 'read_events', return_value=result):
+            response = self.client.get(self.urls[0])
+        self.assertEqual(response.status_code, 200)
+        timeline = response.content.decode().split('<ol class="event-list">', 1)[1].split('</ol>', 1)[0]
+        visible, disclosure = timeline.split('<details class="event-details">', 1)
+        self.assertIn('Exception class: ValueError', visible)
+        self.assertIn('Exception class: ValueError', disclosure)
+        self.assertIn('<summary>Event details', disclosure)
+        self.assertIn('</details>', disclosure)
+        self.assertNotIn('Sanitized frame:', disclosure)
+        self.assertNotIn('Open run details', timeline)
+
+    def test_pagination_links_preserve_filters(self):
+        self.client.force_login(self.admin)
+        for attempt in range(51):
+            self.assertTrue(diagnostics.log_event(
+                'phase.started', 'worker', run_id=self.run.pk, fields={'attempt': attempt},
+            ))
+        filters = {'event_type': 'phase.started', 'run_id': str(self.run.pk)}
+        first = self.client.get(self.urls[0], filters)
+        next_href = unescape(re.search(r'<a href="([^"]+)">Next page</a>',
+                                       first.content.decode()).group(1))
+        self.assertEqual(parse_qs(urlsplit(next_href).query),
+                         {**{key: [value] for key, value in filters.items()}, 'offset': ['50']})
+        second = self.client.get(self.urls[0] + next_href)
+        self.assertContains(second, 'attempt: 0')
+        previous_href = unescape(re.search(r'<a href="([^"]+)">Previous page</a>',
+                                           second.content.decode()).group(1))
+        self.assertEqual(parse_qs(urlsplit(previous_href).query),
+                         {**{key: [value] for key, value in filters.items()}, 'offset': ['0']})
 
     def test_dashboard_renders_complete_snapshots_and_worker_observation(self):
         self.client.force_login(self.admin)

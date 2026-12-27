@@ -1,7 +1,7 @@
 ---
 name: swarm-documentation
 description: Maintain approved architecture, setup, feature, and workflow documentation using implementation and test evidence. Documentation-only; preserve existing custom agents and historical facts.
-tools: [read, search, edit]
+tools: ["*"]
 user-invocable: true
 ---
 

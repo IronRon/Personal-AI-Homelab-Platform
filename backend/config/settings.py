@@ -55,13 +55,15 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'apps.core.diagnostic_middleware.DiagnosticMiddleware',
     'django.middleware.security.SecurityMiddleware',
-    'django.contrib.sessions.middleware.SessionMiddleware',
+    'apps.core.session_backend.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
+
+SESSION_ENGINE = 'apps.core.session_backend'
 
 # Values are validated lazily by the diagnostic service, not during startup.
 DIAGNOSTICS_DIR = os.environ.get(

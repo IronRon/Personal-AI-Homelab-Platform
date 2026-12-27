@@ -3,6 +3,8 @@ import base64
 import binascii
 import ipaddress
 import json
+import math
+import re
 import socket
 import time
 from dataclasses import dataclass, field
@@ -28,6 +30,9 @@ MAX_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_CHAT_REQUEST_BYTES = 24 * 1024 * 1024
 MAX_PROVIDER_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_HTTP_ERROR_BYTES = 4096
+MAX_DISCOVERED_MODELS = 512
+_LEGACY_THINK = object()
+_MODEL_NAME = re.compile(r"(?!.*://)(?!.*//)[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}\Z")
 
 _METRIC_LIMITS = {
     "prompt_eval_count": 1_000_000_000,
@@ -185,7 +190,10 @@ class OllamaService:
         conversation.append({"role": "user", "content": message.strip()})
         return self.chat_messages(conversation, tools=tools)
 
-    def chat_messages(self, messages, tools=None, response_format=None) -> OllamaChatResponse:
+    def chat_messages(
+        self, messages, tools=None, response_format=None, *, think=_LEGACY_THINK,
+        generation_options=None,
+    ) -> OllamaChatResponse:
         """Send a complete Ollama conversation, optionally enabling function tools."""
         if not isinstance(messages, list) or not messages:
             raise ValueError("At least one conversation message is required.")
@@ -246,6 +254,33 @@ class OllamaService:
                 "num_ctx": settings.OLLAMA_NUM_CTX,
             },
         }
+        if think is not _LEGACY_THINK:
+            if think is None:
+                del payload["think"]
+            elif type(think) is bool or (
+                isinstance(think, str) and think in ("low", "medium", "high")
+            ):
+                payload["think"] = think
+            else:
+                raise ValueError("Invalid thinking preference.")
+        if generation_options is not None:
+            if not isinstance(generation_options, dict) or set(generation_options) - {
+                "temperature", "top_p", "num_predict", "num_ctx"
+            }:
+                raise ValueError("Invalid generation options.")
+            for key, value in generation_options.items():
+                if key in ("num_predict", "num_ctx"):
+                    maximum = 8192 if key == "num_predict" else 1_048_576
+                    valid = type(value) is int and 1 <= value <= maximum
+                else:
+                    maximum = 2 if key == "temperature" else 1
+                    valid = (
+                        type(value) in (float, int) and math.isfinite(value)
+                        and 0 <= value <= maximum
+                    )
+                if not valid:
+                    raise ValueError("Invalid generation options.")
+                payload["options"][key] = value
         if tools:
             payload["tools"] = tools
         if response_format is not None:
@@ -282,6 +317,53 @@ class OllamaService:
         return self._operation(
             "capabilities", "/api/show", {"model": self.model}, self._parse_capabilities,
         )
+
+    def list_installed_models(self):
+        """Bounded tags lookup. A tag is installed, not necessarily loaded."""
+        data = self._request_json("/api/tags", None, {})
+        models = data.get("models")
+        if not isinstance(models, list) or len(models) > MAX_DISCOVERED_MODELS:
+            raise OllamaResponseError("Ollama returned an invalid model list.")
+        result = []
+        for item in models:
+            name = item.get("name") if isinstance(item, dict) else None
+            if not isinstance(name, str) or not _MODEL_NAME.fullmatch(name) or name in result:
+                raise OllamaResponseError("Ollama returned an invalid model list.")
+            result.append(name)
+        return result
+
+    def get_thinking_choices(self):
+        """Return supported explicit choices, conservatively interpreting /api/show."""
+        data = self._request_json("/api/show", {"model": self.model}, {})
+        thinking = data.get("thinking")
+        if not isinstance(thinking, dict):
+            return {}
+        values = thinking.get("values")
+        if not isinstance(values, list) or not values or len(values) > 16:
+            return {}
+        if any(type(value) is not bool and (
+            not isinstance(value, str) or value not in ("low", "medium", "high")
+        ) for value in values):
+            return {}
+        if len({(type(value), value) for value in values}) != len(values):
+            return {}
+        if "default" not in thinking:
+            return {}
+        default = thinking["default"]
+        if not any(
+            type(default) is type(value) and default == value for value in values
+        ):
+            return {}
+        choices = {}
+        if any(value is True for value in values):
+            choices["on"] = True
+        if any(value is False for value in values):
+            choices["off"] = False
+        # Ollama's named levels are preferences, not proof reasoning is off.
+        if "low" in values and "high" in values:
+            choices.setdefault("off", "low")
+            choices.setdefault("on", "high")
+        return choices
 
     @staticmethod
     def _parse_capabilities(data):
@@ -344,14 +426,14 @@ class OllamaService:
             pass
 
     def _request_json(self, path, payload, fields):
-        """POST bounded JSON to Ollama using this service's transport policy."""
+        """Send bounded JSON using this service's transport policy."""
         try:
-            request_body = json.dumps(payload).encode("utf-8")
+            request_body = None if payload is None else json.dumps(payload).encode("utf-8")
         except (TypeError, ValueError, UnicodeEncodeError):
             fields["error_category"] = "invalid_request"
             raise ValueError("Ollama request data must be valid JSON.") from None
-        _bounded_integer(fields, "request_bytes", len(request_body), 52_428_800)
-        if len(request_body) > MAX_CHAT_REQUEST_BYTES:
+        _bounded_integer(fields, "request_bytes", len(request_body or b""), 52_428_800)
+        if request_body is not None and len(request_body) > MAX_CHAT_REQUEST_BYTES:
             fields["error_category"] = "request_too_large"
             raise ValueError("Ollama request exceeds the maximum payload size.")
 
@@ -359,7 +441,7 @@ class OllamaService:
             url=f"{self.base_url}{path}",
             data=request_body,
             headers={"Content-Type": "application/json"},
-            method="POST",
+            method="GET" if payload is None else "POST",
         )
 
         try:
@@ -368,6 +450,8 @@ class OllamaService:
                 if self.local_only else urlopen
             )
             with open_request(request, timeout=self.timeout) as response:
+                if payload is None and type(response.status) is int and not 200 <= response.status < 300:
+                    raise OllamaHTTPError("Ollama returned an HTTP error.")
                 response_body = response.read(MAX_PROVIDER_RESPONSE_BYTES + 1)
         except HTTPError as exc:
             _bounded_integer(fields, "http_status", exc.code, 599, minimum=100)

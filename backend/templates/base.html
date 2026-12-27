@@ -4,6 +4,30 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>{% block title %}Personal AI Homelab Platform{% endblock %}</title>
+    <script type="text/javascript">
+      (() => {
+        const originalFetch = window.fetch;
+        if (!originalFetch) return;
+        window.fetch = async function (...args) {
+          const response = await originalFetch.apply(this, args);
+          if (response.url && new URL(response.url, document.baseURI).origin === location.origin &&
+              response.headers.get('X-Session-Update-Discarded')) {
+            const showWarning = () => {
+              const notice = document.getElementById('session-save-warning');
+              if (!notice || !notice.hidden) return;
+              notice.hidden = false;
+              notice.textContent = 'Some session changes were not saved. Other changes may have completed; check the result before trying again.';
+            };
+            if (document.readyState === 'loading') {
+              document.addEventListener('DOMContentLoaded', showWarning, {once: true});
+            } else {
+              showWarning();
+            }
+          }
+          return response;
+        };
+      })();
+    </script>
     <style>
       :root {
         --bg: #0f172a;
@@ -404,21 +428,17 @@
         }
       }
     </style>
+    {% include 'ui/command_shell_styles.html' %}
   </head>
-  <body>
-    <header class="topbar">
-      <div class="container nav">
-        <a href="/" class="brand">Personal AI Homelab Platform</a>
-        <nav class="nav-links" aria-label="Main navigation">
-          <a href="/">Home</a>
-          <a href="{% url 'food_today' %}">Food</a>
-          <a href="{% url 'video_project_list' %}">Video Editor</a>
-          <a href="{% url 'assistant_chat' %}">AI Assistant</a>
-        </nav>
-      </div>
-    </header>
+  <body class="{% block body_class %}{% endblock %}">
+    <div id="session-save-warning" class="warning" role="alert" aria-live="assertive" style="margin:1rem" hidden></div>
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+    {% block site_header %}
+    {% include 'ui/command_navigation.html' %}
+    <header class="platform-header">Personal AI Homelab Platform</header>
+    {% endblock %}
 
-    <main class="container content">
+    <main class="container content" id="main-content" tabindex="-1">
       {% if messages %}
         <div class="messages{% if video_editor_ui %} video-messages{% endif %}"{% if not video_editor_ui %} aria-live="polite"{% endif %}>
           {% for message in messages %}
@@ -428,5 +448,23 @@
       {% endif %}
       {% block content %}{% endblock %}
     </main>
+    <script>
+      (() => {
+        const disclosure = document.getElementById('platform-disclosure');
+        const summary = disclosure.querySelector('summary');
+        const narrow = window.matchMedia('(max-width: 768px)');
+        function reflow() {
+          if (narrow.matches) {
+            // Keep focused links visible when a desktop viewport becomes narrow.
+            disclosure.open = disclosure.contains(document.activeElement);
+          } else {
+            disclosure.open = true;
+            if (document.activeElement === summary) disclosure.querySelector('nav a').focus();
+          }
+        }
+        narrow.addEventListener('change', reflow);
+        reflow();
+      })();
+    </script>
   </body>
 </html>

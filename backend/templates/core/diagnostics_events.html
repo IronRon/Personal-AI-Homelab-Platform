@@ -8,19 +8,37 @@
     <ol class="event-list">
       {% for event in result.events %}
         <li>
-          <strong>{{ event.event_type }}</strong> — {{ event.severity }} — {{ event.component }}
-          <br><time datetime="{{ event.timestamp }}">{{ event.timestamp }}</time>
-          {% if event.project_id %}<br>Project ID: {{ event.project_id }}{% endif %}
-          {% if event.run_id %}<br>Run ID: {{ event.run_id }}
-            {% if event.run_detail_url %} — <a href="{{ event.run_detail_url }}">Open run details</a>{% endif %}
+          <div class="event-header">
+            <strong class="event-type">{{ event.event_type }}</strong>
+            <span class="event-meta">Severity: {{ event.severity }} · Component: {{ event.component }} ·
+              <time datetime="{{ event.timestamp }}">{{ event.timestamp }}</time></span>
+          </div>
+          {% if event.exception or event.fields.error_category or event.fields.outcome or event.fields.status or event.fields.http_status %}
+            <p class="event-context">
+              {% if event.exception %}Exception class: {{ event.exception.class }}{% endif %}
+              {% if event.fields.error_category %} Error category: {{ event.fields.error_category }}{% endif %}
+              {% if event.fields.outcome %} Outcome: {{ event.fields.outcome }}{% endif %}
+              {% if event.fields.status %} Status: {{ event.fields.status }}{% endif %}
+              {% if event.fields.http_status %} HTTP status: {{ event.fields.http_status }}{% endif %}
+            </p>
           {% endif %}
-          {% if event.phase_id %}<br>Phase ID: {{ event.phase_id }}{% endif %}
-          {% if event.job_id %}<br>Job ID: {{ event.job_id }}{% endif %}
-          {% if event.request_id %}<br>Request ID: {{ event.request_id }}{% endif %}
-          {% for key, value in event.fields.items %}<br>{{ key }}: {{ value }}{% endfor %}
-          {% if event.exception %}
-            <br>Exception class: {{ event.exception.class }}
-            {% for frame in event.exception.frames %}<br>Sanitized frame: {{ frame.file }}:{{ frame.line }} ({{ frame.function }}){% endfor %}
+          {% if event.run_id and event.run_detail_url %}
+            <p class="event-run-link"><a href="{{ event.run_detail_url }}">Open run details<span class="visually-hidden"> for event {{ forloop.counter }}: {{ event.event_type }} at {{ event.timestamp }}</span></a></p>
+          {% endif %}
+          {% if event.project_id or event.run_id or event.phase_id or event.job_id or event.request_id or event.fields or event.exception %}
+            <details class="event-details">
+              <summary>Event details<span class="visually-hidden"> for event {{ forloop.counter }}: {{ event.event_type }} at {{ event.timestamp }}</span></summary>
+              <div class="event-details-content">
+                {% if event.project_id %}<p>Project ID: {{ event.project_id }}</p>{% endif %}
+                {% if event.run_id %}<p>Run ID: {{ event.run_id }}</p>{% endif %}
+                {% if event.phase_id %}<p>Phase ID: {{ event.phase_id }}</p>{% endif %}
+                {% if event.job_id %}<p>Job ID: {{ event.job_id }}</p>{% endif %}
+                {% if event.request_id %}<p>Request ID: {{ event.request_id }}</p>{% endif %}
+                {% for key, value in event.fields.items %}<p>{{ key }}: {{ value }}</p>{% endfor %}
+                {% if event.exception %}<p>Exception class: {{ event.exception.class }}</p>{% endif %}
+                {% for frame in event.exception.frames %}<p>Sanitized frame: {{ frame.file }}:{{ frame.line }} ({{ frame.function }})</p>{% endfor %}
+              </div>
+            </details>
           {% endif %}
         </li>
       {% empty %}<li>No matching retained events. Earlier events may have expired or rotated.</li>{% endfor %}

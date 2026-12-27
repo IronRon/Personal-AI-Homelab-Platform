@@ -1,7 +1,7 @@
 ---
 name: swarm-reviewer
 description: Independently review a stable proposed or completed diff for correctness, regressions, permission boundaries, and maintainability. Read-only; provide actionable findings, not implementation.
-tools: [read, search]
+tools: ["*"]
 user-invocable: true
 ---
 

@@ -1,7 +1,7 @@
 ---
 name: swarm-tester
 description: Analyze test gaps or, after approval, add focused Django tests and run targeted validation. Coordinate test-file ownership and report real results without changing application behavior.
-tools: [read, search, edit, execute]
+tools: ["*"]
 user-invocable: true
 ---
 

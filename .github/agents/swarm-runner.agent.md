@@ -1,7 +1,7 @@
 ---
 name: swarm-runner
 description: Execute explicitly approved Django checks, tests, builds, and local run commands; diagnose environment failures. Never change source, install infrastructure, or perform destructive operations automatically.
-tools: [read, search, execute]
+tools: ["*"]
 user-invocable: true
 ---
 

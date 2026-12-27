@@ -1339,7 +1339,20 @@ Do not test destructive migrations or AI write tools against the only copy of re
 
 **Dependencies:** Phase 0 findings.
 
-**Current status:** The Django project, Core and Food apps, SQLite configuration, shared templates, Food migrations, and tested Food catalogue/consumption workflows exist. User-facing authentication flows, the common Job model, AI provider/tools, and AI activity records remain future work.
+**Current status:** The Django project, Core and Food apps, SQLite configuration, shared templates, Food migrations, and tested Food catalogue/consumption workflows exist. The Assistant app now provides a limited Ollama-backed chat with Food tools and session-scoped settings. User-facing authentication flows, a common Job model, a provider-agnostic AI abstraction, domain-level AI activity/audit records beyond the current bounded provider diagnostics, persistent conversation archives, and long-term assistant memory remain future work.
+
+**Implemented Assistant milestone (limited slice):**
+
+- The Assistant calls the configured Ollama HTTP API. Its model selector discovers installed model names from Ollama `/api/tags`; thinking choices are queried from `/api/show`. This is model discovery, not provider discovery: the Assistant currently supports Ollama only. The UI reports installed models, while loaded state remains unknown. Discovery distinguishes unreachable, timeout, and provider/response errors; if discovery is unavailable, only the configured legacy model can be tried when applying a configuration. A configured model name is not proof that it is installed, loaded, or capable of reliable tool use.
+- The regular Assistant path does not enforce loopback-only URLs, bypass proxies, or refuse redirects. Local-first intent therefore does not guarantee that prompts remain on the same machine; configure a trusted endpoint and network. The separate Video drafting path has stricter loopback transport rules, which do not apply here.
+- Saved profiles are shared by the local application instance, not per-account. A profile stores its preferred model, optional customization prompt, temperature, top-p, optional output-token limit, and default thinking preference. Applying it copies those settings and the current context-size setting into the current Django browser session. Saving or editing a profile does not apply it to an existing session snapshot. If the saved preference differs from the model pinned to the session, the interface offers an accessible, explicit choice to use the pinned model rather than silently replacing it.
+- The profile prompt is passed separately as explicitly untrusted user customization; it does not replace the fixed, application-owned system instructions. Tool availability and authorization remain server-controlled by the current session's read/write switches and per-tool allowlists. Write-tool calls create validated pending proposals; a separate server-side confirmation is required to make the Food change. A profile cannot grant tool permissions.
+- Applying a different configuration while history exists requires confirmation and retains that history for replay under the new configuration, marked by a configuration boundary. A new conversation clears the recent chat history, pending proposal, and active turn. If a saved profile is selected, reset refreshes the session snapshot from it; if it was deleted, the selection is cleared and the configured legacy model is used. A session-only model/configuration with no saved profile remains applied across reset. Profile edits/deletion do not rewrite an already-applied session snapshot before reset, and reset does not change the session's tool permissions.
+- Explicit thinking On/Off choices are offered only when Ollama reports recognizable supported choices. For a profile/session configuration, “Default” omits the request's `think` field; the legacy unprofiled path continues to use configured `OLLAMA_THINK`. Unknown or unavailable capability data does not authorize an explicit On/Off choice, which is rejected. A reported “off” may map to a model's lowest named level and is not proof that reasoning is disabled. The UI displays only thinking text actually returned by Ollama; absent text stays empty, and returned text may be incomplete rather than a complete record of internal processing.
+- The conversation keeps at most the latest 40 messages in the Django browser session; it is not a persistent conversation archive. Long-term assistant memory and model benchmarking are deferred. The project-specific model comparison remains pending, and fake-provider tests do not establish real Ollama inference quality or model availability.
+- The initial Assistant profile migration, [0001_initial.py](../backend/apps/assistant/migrations/0001_initial.py), has been created but has **not** been applied to the development database. Applying the normal project migrations is required before using the shared saved-profile table; isolated test-database migrations are not evidence that the development database was migrated.
+
+**Final validation evidence supplied for this milestone:** 751 full-suite tests passed; the Django check, migration-drift check, and diff check passed. Fake-provider isolated browser checks verified delayed profile deletion and superseded responses at desktop 1440×1000 and mobile 390×844, with no overflow or browser errors. Earlier fake-provider UI/profile/thinking/Food-permission checks covered widths 390, 800, and 1440. No real database was migrated or used, and no real model/provider or inference was tested. Zoom and assistive-technology testing remain unverified. Relevant test coverage includes [profile and discovery tests](../backend/apps/assistant/test_profiles_and_discovery.py), [session-isolation tests](../backend/apps/assistant/test_session_isolation.py), [agent tests](../backend/apps/assistant/test_agent.py), and [view tests](../backend/apps/assistant/test_views.py).
 
 **Suggested deliverables:**
 
@@ -1348,14 +1361,15 @@ Do not test destructive migrations or AI write tools against the only copy of re
 - responsive shell/dashboard;
 - SQLite database and migrations;
 - `Job` table with basic status display, even if execution is still simple;
-- AI provider abstraction with one local provider;
-- internal typed tool registry;
-- one trivial Food tool such as `list_recipes` or `calculate_meal_metrics`;
+- a provider-agnostic abstraction beyond the current Ollama-specific Assistant service;
+- additional domain tools beyond the current Assistant Food tools;
 - audit/log record for AI tool calls.
 
 **Technical challenges:** Avoiding coupling between views, tools, and ORM.
 
 **Acceptance criteria:** From the browser, the user can ask the local AI a constrained Food question, the AI calls a validated application tool, and the result is shown without the model accessing the database directly.
+
+The current Assistant covers a limited version of this slice using Ollama and Food tools. Automated/fake-provider validation does not verify real local-model behavior; the broader provider, audit, authentication, and conversation-persistence work above remains open.
 
 **Deferred:** Production queue, MCP server, PostgreSQL, cloud providers.
 
@@ -1669,6 +1683,7 @@ This table is a summary. Important decisions should later receive individual fil
 | 0.8.0 | 2026-12-16 | Recorded the final supplied 182-pass/zero-skip Video/Assistant test run and successful Django/in-memory migration-drift checks; actual graphics, target-PC, and real-model checks remain pending. |
 | 0.9.0 | 2026-12-23 | Documented current centralized diagnostics code, security and operational boundaries; no tests were run for this documentation update. |
 | 1.0.0 | 2026-12-25 | Documented configured Ollama usage diagnostics, bounded derived monitoring and worker-observation semantics, and conservative severity/time retention; no tests or runtime checks were run for this documentation update. |
+| 1.1.0 | 2026-12-26 | Recorded the implemented Assistant profile/discovery/session-configuration slice, its provider and inference limits, and the accessible pinned-model choice. Final supplied validation passed 751 isolated tests plus Django, migration-drift, and diff checks; fake-provider browser validation covered profile/concurrency behavior and desktop/mobile layouts. No real database or real model/provider was used; zoom and assistive-technology checks remain unverified. Persistent conversations, memory, and benchmarking remain deferred. |
 
 ## 23.2 Experiments and findings
 

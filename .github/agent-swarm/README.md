@@ -139,13 +139,14 @@ that also recognize plain `.md` agents do not mistake a README for an agent.
 .github/
 |-- agents/
 |   |-- product-discovery.agent.md              existing, unchanged
-|   |-- implementation-documentation-sync.md    existing, unchanged
+|   |-- implementation-documentation-sync.md     existing, unchanged
 |   |-- swarm-orchestrator.agent.md
 |   |-- swarm-researcher.agent.md
 |   |-- swarm-planner.agent.md
 |   |-- swarm-coder.agent.md
 |   |-- swarm-tester.agent.md
 |   |-- swarm-designer.agent.md
+|   |-- swarm-critic.agent.md
 |   |-- swarm-runner.agent.md
 |   |-- swarm-reviewer.agent.md
 |   |-- swarm-documentation.agent.md
@@ -165,6 +166,7 @@ that also recognize plain `.md` agents do not mistake a README for an agent.
 | [swarm-coder](../agents/swarm-coder.agent.md) | Approved implementation; Core/shared integrations | read, search, edit, execute |
 | [swarm-tester](../agents/swarm-tester.agent.md) | Test-gap analysis; approved focused test changes/execution | read, search, edit, execute |
 | [swarm-designer](../agents/swarm-designer.agent.md) | Read-only UI/UX and accessibility proposal | read, search |
+| [swarm-critic](../agents/swarm-critic.agent.md) | Independent challenge of design, assumptions, and completed work | read, search |
 | [swarm-runner](../agents/swarm-runner.agent.md) | Approved execution/environment diagnosis; no source edits | read, search, execute |
 | [swarm-reviewer](../agents/swarm-reviewer.agent.md) | Independent stable-diff review; no fixes | read, search |
 | [swarm-documentation](../agents/swarm-documentation.agent.md) | Approved documentation-only updates | read, search, edit |
@@ -179,8 +181,35 @@ or coder and reviewer.
 
 Every definition uses documented `name`, `description`, `tools`, and
 `user-invocable` frontmatter. There are no model pins, custom server definitions,
-agent allowlist fields, or host-specific handoff chains. Only the orchestrator
-declares the delegation tool; workers explicitly must not delegate.
+agent allowlist fields, or host-specific handoff chains. Within the swarm, only the
+orchestrator declares the delegation tool; swarm workers explicitly must not delegate.
+The existing Implementation Documentation Sync agent is separate and unchanged.
+
+A dedicated browser QA agent is deferred until its required browser tools are
+verified in that custom-agent context. The orchestrator must distinguish actual
+browser checks from source review and report unavailable checks.
+
+On 2026-12-25, a fresh chat reported invoking `swarm-critic` for a read-only
+handoff critique; a delegated `task` call was visible in its transcript. This
+smoke check does not establish discovery or tool enforcement in other hosts.
+
+### Browser capability probe — 2026-12-25
+
+The parent SDK-backed session exposed integrated-browser tools named
+`openBrowserPage`, `navigatePage`, `readPage`, `screenshotPage`, and
+`runPlaywrightCode`. These runtime names do not establish canonical qualified
+tool references for custom-agent frontmatter. Probes of `swarm-designer` and
+`swarm-coder` reported no browser tools in their own tool interfaces. A future
+browser QA agent must verify its own actual tools and capabilities; do not infer
+its access from the parent session or enable arbitrary code execution by default.
+
+The [VS Code browser tools](https://code.visualstudio.com/docs/agents/run/browser-tools)
+are the first option to investigate. If they cannot satisfy the approved QA
+workflow, evaluate [Playwright MCP](https://github.com/microsoft/playwright-mcp)
+separately. This probe did not install Playwright or configure MCP; `node` and
+`npx` were not found on the probing shell's PATH. Any installation or configuration
+requires explicit approval. Use isolated browser profiles and synthetic application
+data, and treat screenshots, traces, and browser state as potentially sensitive.
 
 Read [shared instructions](shared-instructions.md) in every context. Existing
 [Product Discovery](../agents/product-discovery.agent.md) remains the interview
@@ -196,20 +225,30 @@ Neither existing agents nor repository/editor instructions are overwritten.
 2. The orchestrator identifies module ownership and necessary evidence.
 3. Independent implementation research, UI analysis and test-gap analysis may run
    concurrently. Planning waits for its prerequisite findings.
-4. The orchestrator consolidates the findings and presents a minimal plan, exact
+4. The orchestrator relays specialist questions and relevant evidence, then presents
+   the responses and disagreements. For substantial proposals, use one independent
+   critique and one revision by default; escalate unresolved decisions to the user.
+   Additional rounds require material new evidence.
+5. The orchestrator consolidates the findings and presents a minimal plan, exact
    writable files, tests, side effects, dependencies and risks.
-5. **Stop for user approval.** Silence or approval to investigate is not approval
+6. **Stop for user approval.** Silence or approval to investigate is not approval
    to implement.
-6. Assign a coder or domain specialist for each implementation task. Give test and
-   documentation files explicit owners as well.
-7. Once relevant changes are stable, run approved focused tests/checks. The tester
+7. Assign a coder or domain specialist for each implementation task and one
+   integration owner. Give test, documentation and shared files explicit owners.
+8. Once relevant changes are stable, run approved focused tests/checks. The tester
    may add assigned tests; the runner handles separately owned environment work.
-8. Request independent read-only review of the stable diff and actual validation
+9. Request independent read-only review of the stable diff and actual validation
    evidence. Review may overlap a read-only test run, not ongoing edits.
-9. Implementer fixes verified findings; rerun affected checks. Documentation then
+10. Implementer fixes verified findings; rerun affected checks. Documentation then
    records what was actually implemented and verified.
-10. Consolidate output, unresolved blockers and next steps. Never auto-commit/push
-    or automatically start the next milestone.
+11. Consolidate output, unresolved blockers and next steps. Never auto-commit,
+    merge, push or automatically start the next milestone.
+
+Throughout, maintain the conversation-level decision and integration record from
+the [shared instructions](shared-instructions.md): scope and baseline, ownership,
+dependencies, agreements and disagreements, integration, and verification.
+Pass the relevant record entries into each worker's isolated context; do not create
+a repository tracking file.
 
 For analysis-only requests, finish after findings/plan. Do not "helpfully" write
 source, tests, plans to disk, migrate a database, or start a server.
@@ -233,6 +272,9 @@ Stop: return findings; do not delegate or start implementation.
 For approved implementation, replace the mode and specify the user's actual
 approval, owned paths, command permissions, inputs/outputs and stopping condition.
 Pass shared instructions explicitly; do not assume context inheritance.
+Each worker returns the standard handoff in the shared instructions. The
+orchestrator mediates questions and responses; workers do not delegate or assume
+direct peer messaging.
 
 ## Parallel work and worktrees
 
@@ -255,6 +297,10 @@ necessary uncommitted and untracked changes will reach it. A worktree from HEAD
 will omit this branch's current uncommitted Video features. Do not stash, commit,
 copy secrets/data, or create a missing baseline implicitly. Separate worktrees
 also need separate test databases/media paths and process ownership when relevant.
+Use separate ports and other runtime resources, and do not run agents concurrently
+against the same shared files or database. One integration owner coordinates
+interface changes and reviews the combined result. Local commits or merges require
+explicit user approval.
 Use the host's supported worktree/session workflow with user approval; do not
 assume an ordinary subagent automatically gets its own worktree.
 

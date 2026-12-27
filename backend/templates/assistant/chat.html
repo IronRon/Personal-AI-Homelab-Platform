@@ -8,20 +8,21 @@
   .assistant-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:1rem; margin-bottom:1.25rem; }
   .assistant-heading h1 { margin:0 0 .4rem; font-size:clamp(1.7rem,4vw,2.4rem); }
   .assistant-heading p { margin:0; color:var(--muted); line-height:1.5; }
-  .assistant-status { display:inline-flex; align-items:center; gap:.5rem; color:#bbf7d0; font-size:.82rem; white-space:nowrap; }
-  .status-dot { width:8px; height:8px; border-radius:50%; background:#22c55e; box-shadow:0 0 10px #22c55e88; }
+  .assistant-status { color:var(--muted); font-size:.82rem; }
   .assistant-layout { display:grid; grid-template-columns:minmax(0,1fr) 300px; gap:1rem; align-items:start; }
   .chat-panel,.reasoning-panel { border:1px solid var(--border); border-radius:16px; background:rgba(15,23,42,.72); overflow:hidden; }
   .chat-toolbar { display:flex; justify-content:space-between; align-items:center; gap:1rem; padding:.9rem 1rem; border-bottom:1px solid var(--border); }
   .model-label { color:var(--muted); font-size:.82rem; }
   .model-label strong { color:var(--text); }
-  .chat-log { min-height:420px; max-height:62vh; overflow-y:auto; padding:1.2rem; display:flex; flex-direction:column; gap:1rem; }
+  .chat-log { min-height:10rem; max-height:32vh; overflow-y:auto; padding:1.2rem; display:flex; flex-direction:column; gap:1rem; }
   .welcome { margin:auto; max-width:620px; text-align:center; padding:2rem 1rem; }
   .welcome-mark { display:grid; place-items:center; width:54px; height:54px; border-radius:16px; margin:0 auto 1rem; background:rgba(56,189,248,.14); color:#7dd3fc; font-size:1.5rem; }
   .welcome h2 { margin:.2rem 0 .6rem; }
   .welcome p { color:var(--muted); line-height:1.6; }
   .chat-message { display:flex; gap:.7rem; max-width:92%; align-items:flex-start; }
   .chat-message.user { align-self:flex-end; flex-direction:row-reverse; }
+  .chat-message.boundary { max-width:100%; align-self:stretch; }
+  .chat-message.boundary .message-content { border-style:dashed; color:var(--muted); font-size:.8rem; }
   .avatar { flex:0 0 32px; width:32px; height:32px; display:grid; place-items:center; border-radius:10px; background:#1e293b; color:#bae6fd; font-size:.78rem; font-weight:700; }
   .chat-message.user .avatar { background:#075985; color:#e0f2fe; }
   .message-body { min-width:0; }
@@ -55,10 +56,12 @@
   .quick-prompt:hover { border-color:rgba(56,189,248,.6); background:rgba(56,189,248,.09); }
   .composer { border-top:1px solid var(--border); padding:1rem; }
   .composer form { display:flex; align-items:flex-end; gap:.7rem; }
-  .composer textarea { flex:1; min-height:48px; max-height:160px; resize:vertical; border:1px solid rgba(148,163,184,.35); border-radius:12px; padding:.8rem .9rem; color:var(--text); background:#0b1220; font:inherit; }
-  .composer textarea:focus { outline:2px solid rgba(56,189,248,.45); border-color:#38bdf8; }
-  .send-button { border:0; border-radius:10px; padding:.8rem 1.1rem; background:var(--accent); color:#082f49; font-weight:700; cursor:pointer; min-height:46px; }
-  .send-button:disabled,.quick-prompt:disabled { opacity:.5; cursor:not-allowed; }
+  .composer textarea { flex:1; min-width:0; min-height:48px; max-height:160px; resize:vertical; border:1px solid rgba(148,163,184,.35); border-radius:12px; padding:.8rem .9rem; color:var(--text); background:#0b1220; font:inherit; }
+  .composer label { display:block; margin-bottom:.5rem; }
+  .send-button { border:0; border-radius:3px; padding:.8rem 1.1rem; background:var(--ui-accent); color:#150709; font-weight:700; cursor:pointer; min-height:46px; }
+  .send-button:disabled,.quick-prompt:disabled,.confirm-button:disabled,.cancel-button:disabled {
+    opacity:1; background:#414955; color:#f2f4f7; border-color:#87909d; cursor:not-allowed;
+  }
   .composer-note { color:var(--muted); font-size:.72rem; margin:.55rem 0 0; }
   .error-banner { margin:0 1rem 1rem; padding:.75rem .9rem; border:1px solid rgba(248,113,113,.4); border-radius:10px; color:#fecaca; background:rgba(127,29,29,.2); }
   .reasoning-panel { position:sticky; top:88px; }
@@ -84,28 +87,91 @@
   .pending-action h3 { margin:0 0 .45rem; font-size:.9rem; }
   .pending-action pre { max-height:220px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-size:.76rem; }
   .pending-action-actions { display:flex; gap:.5rem; flex-wrap:wrap; }
-  .confirm-button { border:0; border-radius:8px; padding:.55rem .8rem; background:#16a34a; color:#fff; font-weight:700; cursor:pointer; }
+  .confirm-button { border:0; border-radius:8px; padding:.55rem .8rem; background:#166534; color:#fff; font-weight:700; cursor:pointer; }
   .cancel-button { border:1px solid var(--border); border-radius:8px; padding:.55rem .8rem; background:transparent; color:var(--text); cursor:pointer; }
   @media(max-width:560px) { .settings-body { grid-template-columns:1fr; } }
   .typing { color:var(--muted); font-size:.82rem; padding:.3rem .2rem; }
-  @media(max-width:850px) { .assistant-layout { grid-template-columns:1fr; } .reasoning-panel { position:static; } .reasoning-content pre { max-height:260px; } }
-  @media(max-width:560px) { .assistant-heading { flex-direction:column; } .assistant-status { white-space:normal; } .chat-log { min-height:340px; padding:.9rem; } .quick-prompts { grid-template-columns:1fr; } .chat-message { max-width:100%; } .composer form { align-items:stretch; flex-direction:column; } .send-button { width:100%; } }
+  /* Account for the 240px desktop navigation rail when stacking the panels. */
+  @media(max-width:1100px) { .assistant-layout { grid-template-columns:1fr; } .reasoning-panel { position:static; } .reasoning-content pre { max-height:260px; } }
+  .config-controls { padding:.7rem 1rem; border-bottom:1px solid var(--border); }
+  .config-row { display:flex; flex-wrap:wrap; gap:.6rem; align-items:end; }
+  .config-row label { display:grid; gap:.25rem; font-size:.8rem; flex:1 1 11rem; }
+  .config-controls select,.profile-editor input,.profile-editor textarea,.profile-editor select { width:100%; min-width:0; color:var(--text); background:var(--ui-panel); border:1px solid var(--border); border-radius:4px; padding:.5rem; font:inherit; }
+  .profile-editor { padding:.7rem 0; display:grid; grid-template-columns:repeat(auto-fit,minmax(12rem,1fr)); gap:.6rem; }
+  .profile-editor label { display:grid; gap:.25rem; font-size:.8rem; }
+  .profile-editor .wide { grid-column:1/-1; }
+  .config-note { color:var(--muted); font-size:.8rem; line-height:1.5; margin:.5rem 0; }
+  .model-choice { margin:.6rem 0; padding:.7rem; border:1px solid var(--border); }
+  .model-choice .choice-actions { display:flex; flex-wrap:wrap; gap:.5rem; }
+  @media(max-width:560px) { .assistant-heading { flex-direction:column; } .assistant-status { white-space:normal; } .chat-log { min-height:8rem; max-height:24vh; padding:.9rem; } .quick-prompts { grid-template-columns:repeat(2,minmax(0,1fr)); } .chat-message { max-width:100%; } .composer form { align-items:stretch; flex-direction:column; } .send-button { width:100%; } }
 </style>
 
 <section class="assistant-page">
   <div class="assistant-heading">
     <div>
       <h1>AI Assistant</h1>
-      <p>A private chat interface powered by the Ollama model running on this PC.</p>
+      <p>A private chat interface configured to use an Ollama model.</p>
     </div>
-    <div class="assistant-status"><span class="status-dot"></span> Local model · {{ ollama_model }}</div>
+    <div class="assistant-status">Configured legacy fallback · {{ ollama_model }}</div>
   </div>
 
   <div class="assistant-layout">
     <section class="chat-panel" aria-label="Chat with local AI">
       <div class="chat-toolbar">
-        <div class="model-label">Model <strong>{{ ollama_model }}</strong></div>
+        <div class="model-label" id="applied-config">Applied: <strong>{% if configuration %}{{ configuration.profile_name }} · {{ configuration.model }}{% else %}Legacy default · {{ ollama_model }}{% endif %}</strong></div>
         <button class="subtle-button" type="button" id="new-chat-button">＋ New conversation</button>
+      </div>
+      <section class="config-controls" aria-label="Profile and model">
+        <div class="config-row">
+          <label for="profile-select">Saved profile <select id="profile-select"><option value="">Session model (no profile)</option></select></label>
+          <label for="model-select">Installed model <select id="model-select"><option value="{% if configuration %}{{ configuration.model }}{% else %}{{ ollama_model }}{% endif %}">Applied model (not checked)</option></select></label>
+          <button type="button" class="subtle-button" id="refresh-models">Refresh models</button>
+          <button type="button" class="subtle-button" id="apply-config">Apply to conversation</button>
+        </div>
+        <p id="model-status" class="config-note" role="status">Models not checked. The configured legacy default is not proof of installation.</p>
+        <p id="model-mode-status" class="config-note">Choose a saved profile to stage its preferred model, or select a session model.</p>
+        <fieldset id="model-choice" class="model-choice" hidden>
+          <legend>Choose a model before applying</legend>
+          <p class="config-note">The applied model differs from the saved profile's preferred model; the reason is unknown. The active conversation is unchanged until Apply. Either choice applies the current saved profile settings with the chosen model; existing history will be replayed after confirmation.</p>
+          <div class="choice-actions">
+            <button type="button" class="subtle-button" id="keep-pinned-model"></button>
+            <button type="button" class="subtle-button" id="use-preferred-model"></button>
+          </div>
+        </fieldset>
+        <p id="config-status" class="config-note" role="status">Saved profiles are shared locally. Saving does not apply changes to this conversation.</p>
+        <details>
+          <summary>Manage shared profiles</summary>
+          <p class="config-note">Names: 100 characters; descriptions: 500; prompts: 8,000; model names: 255. Temperature: 0–2; top-p: 0–1; optional output: 1–8,192 tokens. Model names use letters, numbers, dot, underscore, slash, colon and hyphen.</p>
+          <form id="profile-form" class="profile-editor">
+            <label>Name <input name="name" maxlength="100" required></label>
+            <label>Description <input name="description" maxlength="500"></label>
+            <label class="wide">Custom prompt (untrusted customization) <textarea name="prompt" maxlength="8000" rows="3"></textarea></label>
+            <label>Preferred model <input name="preferred_model" maxlength="255" required></label>
+            <label>Temperature (0–2) <input name="temperature" type="number" min="0" max="2" step="any" value="0.8" required></label>
+            <label>Top-p (0–1) <input name="top_p" type="number" min="0" max="1" step="any" value="0.9" required></label>
+            <label>Max output tokens (1–8192, optional) <input name="num_predict" type="number" min="1" max="8192" step="1"></label>
+            <label>Default thinking <select name="default_thinking"><option value="default">Provider default</option><option value="on" disabled>On</option><option value="off" disabled>Off</option></select></label>
+            <div><button class="subtle-button" type="button" id="check-profile-thinking">Check preferred model thinking</button><p class="config-note" id="profile-thinking-status" role="status">On/Off unavailable until the preferred model reports support.</p></div>
+            <div class="wide"><button class="subtle-button" type="submit">Save selected profile</button> <button class="subtle-button" type="button" id="new-profile">New profile</button> <button class="subtle-button" type="button" id="delete-profile">Delete selected profile</button></div>
+          </form>
+        </details>
+      </section>
+      <div id="error-banner" class="error-banner" role="alert" hidden></div>
+      <div class="composer">
+        <label for="thinking-select">Thinking for this response</label>
+        <select id="thinking-select">
+          <option value="profile">Applied profile / legacy default</option>
+          <option value="default">Model/provider default</option>
+          <option value="on" disabled>On</option><option value="off" disabled>Off</option>
+        </select>
+        <p class="config-note" id="thinking-status" role="status">Thinking support not checked. On/Off unavailable until reported by the model.</p>
+        <label for="chat-input">Message your assistant</label>
+        <form id="chat-form">
+          {% csrf_token %}
+          <textarea id="chat-input" name="message" placeholder="Message your local assistant..." rows="2" maxlength="8000" required></textarea>
+          <button class="send-button" id="send-button" type="submit">Send ↑</button>
+        </form>
+        <p class="composer-note">Enter to send · Shift + Enter for a new line · Voice input can be added later</p>
       </div>
       <details class="assistant-settings" id="assistant-settings">
         <summary>⚙ Assistant settings · Read and write permissions</summary>
@@ -152,16 +218,6 @@
         <button class="quick-prompt" type="button" data-prompt="Show me my recent meal-prep batches and their nutrition information.">▦ Recent meal prep</button>
       </div>
 
-      <div id="error-banner" class="error-banner" role="alert" hidden></div>
-
-      <div class="composer">
-        <form id="chat-form">
-          {% csrf_token %}
-          <textarea id="chat-input" name="message" placeholder="Message your local assistant..." rows="2" maxlength="8000" required></textarea>
-          <button class="send-button" id="send-button" type="submit">Send ↑</button>
-        </form>
-        <p class="composer-note">Enter to send · Shift + Enter for a new line · Voice input can be added later</p>
-      </div>
     </section>
 
     <aside class="reasoning-panel" aria-label="Model reasoning panel">
@@ -178,6 +234,7 @@
 
 {{ chat_messages|json_script:"initial-chat-messages" }}
 {{ pending_action|json_script:"pending-action-data" }}
+{{ configuration|json_script:"configuration-data" }}
 
 <script>
 (() => {
@@ -193,9 +250,340 @@
   const writeEnabled = document.getElementById("write-enabled");
   const saveSettingsButton = document.getElementById("save-settings-button");
   const settingsStatus = document.getElementById("settings-status");
+  const profileSelect = document.getElementById("profile-select");
+  const modelSelect = document.getElementById("model-select");
+  const profileForm = document.getElementById("profile-form");
+  const modelStatus = document.getElementById("model-status");
+  const modelModeStatus = document.getElementById("model-mode-status");
+  const modelChoice = document.getElementById("model-choice");
+  const keepPinnedModel = document.getElementById("keep-pinned-model");
+  const usePreferredModel = document.getElementById("use-preferred-model");
+  const applyConfigButton = document.getElementById("apply-config");
+  const configStatus = document.getElementById("config-status");
+  const thinkingSelect = document.getElementById("thinking-select");
+  const thinkingStatus = document.getElementById("thinking-status");
+  const profileThinkingStatus = document.getElementById("profile-thinking-status");
+  const initialConfig = JSON.parse(document.getElementById("configuration-data").textContent);
+  const legacyModel = "{{ ollama_model|escapejs }}";
+  let appliedModel = initialConfig ? initialConfig.model : legacyModel;
+  let profiles = [];
+  let profileRequest = 0;
+  let profileStateVersion = 0;
+  let modelRequest = 0;
+  let thinkingRequest = 0;
+  let profileThinkingRequest = 0;
+  let modelOverride = false;
+  let stagedPreferredModel = null;
+  let unresolvedModelChoice = null;
+  let initialProfilePending = Boolean(initialConfig && initialConfig.profile_id);
+  let initialProfileChoiceChanged = false;
+  let initialModelChanged = false;
+  const initialEditedFields = new Set();
   let pendingAction = null;
   const csrfToken = document.querySelector("[name=csrfmiddlewaretoken]").value;
   let isSending = false;
+
+  async function requestJSON(url, payload) {
+    const response = await fetch(url, payload === undefined ? {credentials:"same-origin"} : {
+      method:"POST", credentials:"same-origin",
+      headers:{"Content-Type":"application/json", "X-CSRFToken":csrfToken},
+      body:JSON.stringify(payload)
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || JSON.stringify(data.errors || "Request failed."));
+    return data;
+  }
+
+  async function refreshProfiles(selected, expectedVersion = profileStateVersion, restoreApplied = false) {
+    const requestId = ++profileRequest;
+    const data = await requestJSON("{% url 'assistant_profiles_api' %}");
+    if (requestId !== profileRequest) return;
+    profiles = data.profiles;
+    const changed = expectedVersion !== profileStateVersion;
+    const currentSelection = profileSelect.value;
+    profileSelect.replaceChildren(new Option("Session model (no profile)", ""));
+    profiles.forEach(profile => profileSelect.add(new Option(profile.name, String(profile.id))));
+    const missingInitialProfile = restoreApplied && selected && !initialProfileChoiceChanged &&
+      !profiles.some(p => String(p.id) === String(selected));
+    if (missingInitialProfile) {
+      profileSelect.value = profiles.some(p => String(p.id) === currentSelection) ? currentSelection : "";
+      initialProfilePending = false;
+      configStatus.textContent = "The saved profile is unavailable. The active snapshot is unchanged. Choose another profile, or apply the selected session model.";
+    } else if (changed && restoreApplied && !initialProfileChoiceChanged && profiles.some(p => String(p.id) === String(selected))) {
+      profileSelect.value = String(selected);
+      const profile = profiles.find(p => String(p.id) === profileSelect.value);
+      fillProfile(profile, initialEditedFields);
+      initialProfilePending = false;
+      if (initialModelChanged) {
+        modelOverride = true;
+      } else if (initialConfig.model !== profile.preferred_model) {
+        requireModelChoice(profile);
+      } else {
+        stagedPreferredModel = profile.preferred_model;
+      }
+    } else if (changed) {
+      profileSelect.value = currentSelection;
+    } else if (selected) {
+      profileSelect.value = String(selected);
+      const profile = profiles.find(p => String(p.id) === profileSelect.value);
+      if (restoreApplied && profile && initialConfig) {
+        modelOverride = initialConfig.model !== profile.preferred_model;
+      }
+      populateProfile(modelOverride);
+      initialProfilePending = false;
+      if (restoreApplied && profile && initialConfig.model !== profile.preferred_model) {
+        requireModelChoice(profile);
+      } else if (unresolvedModelChoice && profile) {
+        updateModelChoice(profile);
+      }
+    }
+    if (!initialProfilePending && configStatus.textContent === "Wait for the selected profile to load, or choose another profile.") {
+      configStatus.textContent = unresolvedModelChoice ?
+        "Choose the applied model or the saved preferred model before applying." :
+        "Profile loaded; the active conversation is unchanged.";
+    }
+  }
+
+  function fillProfile(profile, excludedFields = new Set()) {
+    Object.keys(profile).forEach(key => {
+      const field = profileForm.elements.namedItem(key);
+      if (field && !excludedFields.has(key)) field.value = profile[key] === null ? "" : profile[key];
+    });
+  }
+
+  function clearModelChoice() {
+    unresolvedModelChoice = null;
+    modelChoice.hidden = true;
+  }
+
+  function updateModelChoice(profile) {
+    if (!unresolvedModelChoice || String(profile.id) !== unresolvedModelChoice.profileId) return;
+    if (profile.preferred_model === unresolvedModelChoice.pinned) {
+      clearModelChoice();
+      modelOverride = false;
+      stagedPreferredModel = profile.preferred_model;
+      modelModeStatus.textContent = "The applied model matches the saved profile's preferred model.";
+      return;
+    }
+    unresolvedModelChoice.preferred = profile.preferred_model;
+    keepPinnedModel.textContent = `Keep applied model · ${unresolvedModelChoice.pinned}`;
+    usePreferredModel.textContent = `Use saved preferred model · ${unresolvedModelChoice.preferred}`;
+    modelModeStatus.textContent = "Choose a model before applying this profile.";
+    modelChoice.hidden = false;
+  }
+
+  function requireModelChoice(profile) {
+    unresolvedModelChoice = {
+      profileId: String(profile.id), pinned: initialConfig.model, preferred: profile.preferred_model
+    };
+    updateModelChoice(profile);
+  }
+
+  function selectModelChoice(usePreferred) {
+    if (!unresolvedModelChoice) return;
+    const model = usePreferred ? unresolvedModelChoice.preferred : unresolvedModelChoice.pinned;
+    if (![...modelSelect.options].some(option => option.value === model)) {
+      modelSelect.add(new Option(`${model} (not in current list)`, model));
+    }
+    modelSelect.value = model;
+    modelOverride = !usePreferred;
+    stagedPreferredModel = usePreferred ? model : null;
+    profileStateVersion++;
+    clearModelChoice();
+    modelModeStatus.textContent = usePreferred ?
+      "Saved preferred model staged with the current saved profile settings." :
+      "Applied model staged with the current saved profile settings.";
+    applyConfigButton.focus();
+  }
+
+  keepPinnedModel.addEventListener("click", () => selectModelChoice(false));
+  usePreferredModel.addEventListener("click", () => selectModelChoice(true));
+
+  function populateProfile(preserveOverride = false) {
+    resetProfileThinking();
+    const profile = profiles.find(p => String(p.id) === profileSelect.value);
+    profileForm.reset();
+    if (!profile) {
+      modelOverride = false;
+      stagedPreferredModel = null;
+      modelModeStatus.textContent = "Session model selected; saving a profile does not apply it.";
+      return;
+    }
+    fillProfile(profile);
+    if (!preserveOverride) {
+      modelOverride = false;
+      stagedPreferredModel = profile.preferred_model;
+      if (![...modelSelect.options].some(option => option.value === profile.preferred_model)) {
+        modelSelect.add(new Option(`${profile.preferred_model} (not in current list)`, profile.preferred_model));
+      }
+      modelSelect.value = profile.preferred_model;
+    }
+    modelModeStatus.textContent = modelOverride ?
+      "Session model differs from the saved preferred model; the saved profile is unchanged." :
+      "Saved profile's preferred model staged. Choose another model to override it for this conversation.";
+  }
+
+  function resetProfileThinking() {
+    profileThinkingRequest++;
+    const select = profileForm.elements.namedItem("default_thinking");
+    select.querySelector('[value="on"]').disabled = true;
+    select.querySelector('[value="off"]').disabled = true;
+    profileThinkingStatus.textContent = "On/Off unavailable until the preferred model reports support.";
+  }
+  profileForm.elements.namedItem("preferred_model").addEventListener("input", resetProfileThinking);
+  document.getElementById("check-profile-thinking").addEventListener("click", async () => {
+    resetProfileThinking();
+    const requestId = profileThinkingRequest;
+    const model = profileForm.elements.namedItem("preferred_model").value;
+    try {
+      const data = await requestJSON("{% url 'assistant_thinking_api' %}?model=" + encodeURIComponent(model));
+      if (requestId !== profileThinkingRequest || profileForm.elements.namedItem("preferred_model").value !== model) return;
+      const select = profileForm.elements.namedItem("default_thinking");
+      data.choices.forEach(choice => {
+        const option = select.querySelector(`[value="${choice}"]`);
+        if (option) option.disabled = false;
+      });
+      profileThinkingStatus.textContent = data.choices.length ?
+        `Reported: ${data.choices.join(", ")}. Off may mean the lowest level.` :
+        "Support unknown or unavailable; use provider default.";
+    } catch (error) { if (requestId === profileThinkingRequest) profileThinkingStatus.textContent = error.message; }
+  });
+
+  async function refreshModels() {
+    const requestId = ++modelRequest;
+    modelStatus.textContent = "Checking installed models…";
+    try {
+      const data = await requestJSON("{% url 'assistant_models_api' %}");
+      if (requestId !== modelRequest) return;
+      const previous = modelSelect.value;
+      modelSelect.replaceChildren();
+      data.models.forEach(model => modelSelect.add(new Option(model, model)));
+      if (!data.models.length) modelSelect.add(new Option("No installed models reported", ""));
+      if (data.models.includes(previous)) modelSelect.value = previous;
+      else if (previous) {
+        modelSelect.add(new Option(`${previous} (not in current list)`, previous));
+        modelSelect.value = previous;
+      }
+      modelStatus.textContent = data.models.length ? "Installed model snapshot; rechecked on Apply. Loaded state is unknown." : "No installed models reported. Loaded state is unknown; recheck on Apply.";
+    } catch (error) {
+      if (requestId !== modelRequest) return;
+      const previous = modelSelect.value;
+      modelSelect.replaceChildren(new Option(`Legacy default · ${legacyModel} (not verified)`, legacyModel));
+      if (previous && previous !== legacyModel) {
+        modelSelect.add(new Option(`${previous} (not verified)`, previous));
+        modelSelect.value = previous;
+      }
+      modelStatus.textContent = `${error.message} You may try the configured legacy default; installation is unknown.`;
+    }
+  }
+
+  async function refreshThinking() {
+    const requestId = ++thinkingRequest;
+    thinkingSelect.querySelector('[value="on"]').disabled = true;
+    thinkingSelect.querySelector('[value="off"]').disabled = true;
+    try {
+      const data = await requestJSON("{% url 'assistant_thinking_api' %}");
+      if (requestId !== thinkingRequest || data.model !== appliedModel) return;
+      data.choices.forEach(choice => {
+        const option = thinkingSelect.querySelector(`[value="${choice}"]`);
+        if (option) option.disabled = false;
+      });
+      thinkingStatus.textContent = data.choices.length ?
+        `Reported choices for ${data.model}: ${data.choices.join(", ")}. Off may mean the lowest level, not disabled reasoning.` :
+        "Thinking support unknown or unavailable. Use model/provider default.";
+    } catch (_) {
+      if (requestId === thinkingRequest) thinkingStatus.textContent = "Thinking support unavailable. Use model/provider default.";
+    }
+  }
+
+  profileSelect.addEventListener("change", () => {
+    profileStateVersion++; initialProfileChoiceChanged = true; initialProfilePending = false;
+    clearModelChoice(); populateProfile();
+  });
+  profileForm.addEventListener("input", event => {
+    profileStateVersion++;
+    if (initialProfilePending && event.target.name) initialEditedFields.add(event.target.name);
+  });
+  profileForm.addEventListener("change", event => {
+    profileStateVersion++;
+    if (initialProfilePending && event.target.name) initialEditedFields.add(event.target.name);
+  });
+  modelSelect.addEventListener("change", () => {
+    profileStateVersion++;
+    initialModelChanged = true;
+    modelOverride = Boolean(profileSelect.value || (initialProfilePending && initialConfig && initialConfig.profile_id));
+    clearModelChoice();
+    modelModeStatus.textContent = modelOverride ?
+      "Session model override staged; the saved preferred model is unchanged." :
+      "Session model selected; saving a profile does not apply it.";
+  });
+  document.getElementById("refresh-models").addEventListener("click", refreshModels);
+  document.getElementById("new-profile").addEventListener("click", () => {
+    profileStateVersion++; initialProfileChoiceChanged = true; initialProfilePending = false;
+    clearModelChoice(); profileSelect.value = ""; populateProfile();
+  });
+  profileForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(profileForm));
+    const version = ++profileStateVersion;
+    try {
+      const data = await requestJSON("{% url 'assistant_profiles_api' %}", {action:"save", id:profileSelect.value ? Number(profileSelect.value) : null, profile:values});
+      await refreshProfiles(data.profile.id, version);
+      configStatus.textContent = "Profile saved locally; the active conversation is unchanged.";
+    } catch (error) { configStatus.textContent = error.message; }
+  });
+  document.getElementById("delete-profile").addEventListener("click", async () => {
+    if (!profileSelect.value || !confirm("Delete this shared profile? Active conversations retain their snapshots.")) return;
+    const deletedId = profileSelect.value;
+    const version = ++profileStateVersion;
+    try {
+      await requestJSON("{% url 'assistant_profiles_api' %}", {action:"delete", id:Number(deletedId)});
+      if (initialConfig && String(initialConfig.profile_id) === deletedId) {
+        initialProfilePending = false;
+        initialProfileChoiceChanged = true;
+      }
+      await refreshProfiles(undefined, version);
+      if (version === profileStateVersion) { clearModelChoice(); populateProfile(); }
+      configStatus.textContent = "Profile deleted; the active conversation is unchanged.";
+    } catch (error) { configStatus.textContent = error.message; }
+  });
+  applyConfigButton.addEventListener("click", async () => {
+    if (pendingAction) { configStatus.textContent = "Confirm or cancel the pending Food change first."; return; }
+    if (initialProfilePending) { configStatus.textContent = "Wait for the selected profile to load, or choose another profile."; return; }
+    if (unresolvedModelChoice) { configStatus.textContent = "Choose the applied model or the saved preferred model before applying."; return; }
+    const hasHistory = Boolean(chatLog.querySelector(".chat-message"));
+    if (hasHistory && !confirm("Apply this configuration? Existing history will be replayed under the new configuration.")) return;
+    try {
+      const payload = {
+        profile_id:profileSelect.value ? Number(profileSelect.value) : null,
+        confirm_history:hasHistory
+      };
+      if (payload.profile_id && !modelOverride) {
+        const profile = profiles.find(p => p.id === payload.profile_id);
+        if (!profile) throw new Error("The selected profile is unavailable. Refresh profiles and try again.");
+        if (!stagedPreferredModel) throw new Error("Choose the saved preferred model before applying.");
+        payload.expected_preferred_model = stagedPreferredModel;
+      } else {
+        payload.model = modelSelect.value;
+      }
+      const data = await requestJSON("{% url 'assistant_apply_configuration' %}", payload);
+      document.getElementById("applied-config").textContent = `Applied: ${data.configuration.profile_name} · ${data.configuration.model} (earlier history may be replayed)`;
+      appliedModel = data.configuration.model;
+      if (data.boundary) renderMessage(data.boundary);
+      configStatus.textContent = "Applied to this conversation. The saved profile was not changed.";
+      await refreshThinking();
+    } catch (error) { configStatus.textContent = error.message; }
+  });
+  refreshProfiles(initialConfig && initialConfig.profile_id, profileStateVersion, true).catch(() => { configStatus.textContent = "Profiles unavailable."; });
+  refreshModels();
+  refreshThinking();
+  try {
+    const notice = sessionStorage.getItem("assistant-new-conversation-notice");
+    if (notice) {
+      configStatus.textContent = notice;
+      sessionStorage.removeItem("assistant-new-conversation-notice");
+    }
+  } catch (_) { /* Session storage may be disabled. */ }
 
   // A deliberately small, safe Markdown renderer. It builds DOM nodes and never
   // treats model output as HTML, so scripts or HTML in a response stay as text.
@@ -355,20 +743,25 @@
     }
   }
 
-  function makeMessage(role, content, thinking = "", toolsUsed = []) {
+  function describeRequestedThinking(requested, value) {
+    if (requested !== "legacy") return requested;
+    return typeof value === "boolean" ? `legacy default (${value ? "on" : "off"})` : "legacy default (value not recorded)";
+  }
+
+  function makeMessage(role, content, thinking = "", toolsUsed = [], requestedThinking = null, observedThinking = false, requestedValue = null) {
     const row = document.createElement("article");
     row.className = `chat-message ${role}`;
 
     const avatar = document.createElement("div");
     avatar.className = "avatar";
-    avatar.textContent = role === "user" ? "You" : "AI";
+    avatar.textContent = role === "user" ? "You" : role === "boundary" ? "•" : "AI";
 
     const body = document.createElement("div");
     body.className = "message-body";
 
     const label = document.createElement("div");
     label.className = "message-role";
-    label.textContent = role === "user" ? "You" : "Assistant";
+    label.textContent = role === "user" ? "You" : role === "boundary" ? "Configuration boundary" : "Assistant";
 
     const text = document.createElement("div");
     text.className = "message-content";
@@ -379,6 +772,13 @@
     }
 
     body.append(label, text);
+
+    if (role === "assistant" && requestedThinking !== null) {
+      const observation = document.createElement("div");
+      observation.className = "message-role";
+      observation.textContent = `Requested thinking: ${describeRequestedThinking(requestedThinking, requestedValue)}. Thinking text ${observedThinking ? "returned" : "not returned"}; internal behavior is not known.`;
+      body.append(observation);
+    }
 
     if (role === "assistant" && Array.isArray(toolsUsed) && toolsUsed.length) {
       const toolNote = document.createElement("div");
@@ -469,31 +869,82 @@
     quickPrompts.querySelectorAll("button").forEach(button => { button.disabled = Boolean(pendingAction); });
   }
 
+  function isCurrentProposal(proposalId) {
+    return Boolean(proposalId && pendingAction && pendingAction.proposal_id === proposalId);
+  }
+
+  function setProposalBusy(card, busy) {
+    if (card) card.querySelectorAll(".confirm-button, .cancel-button").forEach(button => { button.disabled = busy; });
+  }
+
+  function showProposalError(message, origin, proposalId) {
+    if (!isCurrentProposal(proposalId)) return;
+    if (errorBanner.hidden ||
+        (["food-confirm", "food-cancel"].includes(errorBanner.dataset.origin) && errorBanner.dataset.proposalId === proposalId)) {
+      showError(message, origin, proposalId);
+    } else {
+      const card = chatLog.querySelector("[data-pending-action]");
+      if (!card) return;
+      let note = card.querySelector("[data-proposal-error]");
+      if (!note) {
+        note = document.createElement("p");
+        note.dataset.proposalError = "true";
+        note.setAttribute("role", "alert");
+        card.append(note);
+      }
+      note.textContent = message;
+    }
+  }
+
   async function confirmPendingAction() {
     const card = chatLog.querySelector("[data-pending-action]");
     const button = card && card.querySelector(".confirm-button");
-    if (button) button.disabled = true;
+    const proposalId = pendingAction && pendingAction.proposal_id;
+    if (!isCurrentProposal(proposalId) || !button || button.disabled) return;
+    setProposalBusy(card, true);
     try {
-      const response = await fetch("{% url 'assistant_confirm_food_action' %}", {method:"POST", headers:{"X-CSRFToken":csrfToken}, credentials:"same-origin"});
+      const response = await fetch("{% url 'assistant_confirm_food_action' %}", {method:"POST", headers:{"X-CSRFToken":csrfToken, "Content-Type":"application/json"}, credentials:"same-origin", body:JSON.stringify({proposal_id:proposalId})});
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "The change could not be completed.");
-      if (card) card.remove();
-      pendingAction = null;
-      input.disabled = false; sendButton.disabled = false;
+      if (!isCurrentProposal(proposalId)) return;
+      showPendingAction(null);
+      clearProposalError(proposalId);
       renderMessage(data.message);
     } catch (error) {
-      if (button) button.disabled = false;
-      errorBanner.textContent = error.message; errorBanner.hidden = false;
+      if (isCurrentProposal(proposalId)) setProposalBusy(card, false);
+      showProposalError(error.message, "food-confirm", proposalId);
     }
   }
 
   async function cancelPendingAction() {
+    const card = chatLog.querySelector("[data-pending-action]");
+    const button = card && card.querySelector(".cancel-button");
+    const proposalId = pendingAction && pendingAction.proposal_id;
+    if (!isCurrentProposal(proposalId) || !button || button.disabled) return;
+    setProposalBusy(card, true);
     try {
-      const response = await fetch("{% url 'assistant_cancel_food_action' %}", {method:"POST", headers:{"X-CSRFToken":csrfToken}, credentials:"same-origin"});
-      if (!response.ok) throw new Error("Could not cancel the proposed change.");
+      const response = await fetch("{% url 'assistant_cancel_food_action' %}", {method:"POST", headers:{"X-CSRFToken":csrfToken, "Content-Type":"application/json"}, credentials:"same-origin", body:JSON.stringify({proposal_id:proposalId})});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not cancel the proposed change.");
+      if (!isCurrentProposal(proposalId)) return;
       showPendingAction(null);
+      clearProposalError(proposalId);
     } catch (error) {
-      errorBanner.textContent = error.message; errorBanner.hidden = false;
+      if (isCurrentProposal(proposalId)) setProposalBusy(card, false);
+      showProposalError(error.message, "food-cancel", proposalId);
+    }
+  }
+
+  function showError(message, origin = "", proposalId = "") {
+    errorBanner.textContent = message;
+    errorBanner.dataset.origin = origin;
+    errorBanner.dataset.proposalId = proposalId || "";
+    errorBanner.hidden = false;
+  }
+
+  function clearProposalError(proposalId) {
+    if (proposalId && ["food-confirm", "food-cancel"].includes(errorBanner.dataset.origin) && errorBanner.dataset.proposalId === proposalId) {
+      errorBanner.hidden = true;
     }
   }
 
@@ -510,7 +961,7 @@
   function renderMessage(message) {
     const welcome = document.getElementById("welcome");
     if (welcome) welcome.remove();
-    chatLog.append(makeMessage(message.role, message.content, message.thinking || "", message.tools_used || []));
+    chatLog.append(makeMessage(message.role, message.content, message.thinking || "", message.tools_used || [], message.requested_thinking ?? null, message.observed_thinking || false, message.requested_thinking_value ?? null));
     chatLog.scrollTop = chatLog.scrollHeight;
   }
 
@@ -552,19 +1003,19 @@
           "X-CSRFToken": csrfToken
         },
         credentials: "same-origin",
-        body: JSON.stringify({message})
+        body: JSON.stringify({message, thinking:thinkingSelect.value})
       });
       const data = await response.json();
       typing.remove();
       if (!response.ok) throw new Error(data.error || "The request failed.");
-      renderMessage({role: "assistant", content: data.answer, thinking: data.thinking, tools_used: data.tools_used || []});
+      renderMessage({role: "assistant", content: data.answer, thinking: data.thinking, tools_used: data.tools_used || [], requested_thinking:data.requested_thinking, requested_thinking_value:data.requested_thinking_value, observed_thinking:data.observed_thinking});
       showPendingAction(data.pending_action);
       showReasoning(data.thinking);
+      thinkingStatus.textContent = `Requested: ${describeRequestedThinking(data.requested_thinking, data.requested_thinking_value)}. Thinking text ${data.observed_thinking ? "was" : "was not"} returned; this does not prove internal reasoning behavior.`;
       input.value = "";
     } catch (error) {
       typing.remove();
-      errorBanner.textContent = error.message || "Something went wrong.";
-      errorBanner.hidden = false;
+      showError(error.message || "Something went wrong.", "chat");
     } finally {
       isSending = false;
       sendButton.disabled = Boolean(pendingAction);
@@ -600,24 +1051,22 @@
 
   newChatButton.addEventListener("click", async () => {
     if (isSending) return;
+    if (pendingAction && !confirm("Starting a new conversation will discard the pending Food proposal. Continue?")) return;
     try {
       const response = await fetch("{% url 'assistant_new_conversation' %}", {
         method: "POST",
         headers: {"X-CSRFToken": csrfToken},
         credentials: "same-origin"
       });
-      if (!response.ok) throw new Error("Could not start a new conversation.");
-      chatLog.replaceChildren();
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not start a new conversation.");
       pendingAction = null;
-      input.disabled = false; sendButton.disabled = false;
-      showWelcomeIfEmpty();
-      showReasoning("");
-      errorBanner.hidden = true;
-      input.value = "";
-      input.focus();
+      const notice = data.warning || "New conversation started with the current configuration.";
+      try { sessionStorage.setItem("assistant-new-conversation-notice", notice); }
+      catch (_) { alert(notice); }
+      location.reload();
     } catch (error) {
-      errorBanner.textContent = error.message;
-      errorBanner.hidden = false;
+      showError(error.message, "new-conversation");
     }
   });
 

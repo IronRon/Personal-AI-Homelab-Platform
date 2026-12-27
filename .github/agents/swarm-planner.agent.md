@@ -1,7 +1,7 @@
 ---
 name: swarm-planner
 description: Turn repository evidence and agreed requirements into a minimal implementation plan with dependencies, ownership, acceptance criteria, and risks. Analysis only.
-tools: [read, search]
+tools: ["*"]
 user-invocable: true
 ---
 

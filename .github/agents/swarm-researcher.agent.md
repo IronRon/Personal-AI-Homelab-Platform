@@ -1,7 +1,7 @@
 ---
 name: swarm-researcher
 description: Read-only exploration of repository implementations, dependencies, call paths, and existing tests. Return bounded findings with file evidence; never edit or execute commands.
-tools: [read, search]
+tools: ["*"]
 user-invocable: true
 ---
 

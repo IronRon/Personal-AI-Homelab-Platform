@@ -1,14 +1,118 @@
 {% extends 'core/diagnostics_base.html' %}
+{% block title %}Monitoring dashboard · Diagnostics{% endblock %}
+{% block body_class %}diag-overview{% endblock %}
+{% block site_header %}
+{{ block.super }}
+<style>
+  .diag-overview .diagnostics {
+    --diag-panel: var(--ui-panel); --diag-panel-raised: var(--ui-panel-raised);
+    --diag-line: var(--ui-border); --diag-text: var(--ui-text);
+    --diag-muted: var(--ui-muted); --diag-accent: #ff8990;
+  }
+  .diag-overview .diagnostics a:hover { color: #ffc0c4; }
+  .diag-overview .diagnostics .diag-hero {
+    position: relative; overflow: hidden; padding: clamp(2rem, 4vw, 3.5rem) 0 2rem;
+    border-bottom: 1px solid var(--ui-border);
+  }
+  .diag-overview .diag-hero::after {
+    content: ""; position: absolute; right: 2%; top: -5rem; width: 18rem; height: 15rem;
+    border: 1px solid #54202a; transform: skewX(-30deg); pointer-events: none;
+    box-shadow: 1rem 0 0 -0.95rem #ad3743, 2rem 0 0 -1.95rem #672833;
+  }
+  .diag-overview .diag-eyebrow {
+    display: block; margin: 0 0 .65rem; color: #ff8990; font-size: .7rem;
+    font-weight: 750; letter-spacing: .16em; text-transform: uppercase;
+  }
+  .diag-overview .diag-hero h1 {
+    position: relative; z-index: 1; margin: 0 0 .6rem; font-size: clamp(2rem, 3.4vw, 3.6rem);
+    letter-spacing: -.045em; line-height: 1.05;
+  }
+  .diag-overview .diag-hero .intro { position: relative; z-index: 1; max-width: 50rem; margin: 0; }
+  .diag-overview .diagnostics .snapshot { margin: 2rem 0; padding: 0; border: 0; background: transparent; }
+  .diag-overview .diag-section-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem 1rem; margin-bottom: 1rem; }
+  .diag-overview .diag-section-heading h2 { margin: 0; font-size: 1.2rem; letter-spacing: -.02em; }
+  .diag-overview .diag-section-heading p { margin: 0; color: var(--ui-muted); font-size: .8rem; }
+  .diag-overview .diagnostics .snapshot-grid { grid-template-columns: minmax(17rem, .8fr) minmax(0, 2fr); align-items: stretch; }
+  .diag-overview .diagnostics .snapshot-grid > section,
+  .diag-overview .diagnostics .panel:not(.snapshot) {
+    position: relative; min-width: 0; margin: 0; padding: clamp(1rem, 1.8vw, 1.5rem);
+    border: 1px solid var(--ui-border); border-radius: 4px 16px 4px 4px;
+    background: linear-gradient(145deg, #171a22, #101319 70%);
+  }
+  .diag-overview .diagnostics .snapshot-grid > .worker-panel::before {
+    content: ""; position: absolute; top: -1px; left: 1.25rem; width: 3.5rem; height: 2px; background: var(--ui-accent);
+  }
+  .diag-overview .diagnostics .snapshot-grid h3 { margin: 0 0 1rem; font-size: 1.05rem; }
+  .diag-overview .diagnostics .snapshot-grid p { line-height: 1.55; }
+  .diag-overview .diagnostics .snapshot-grid > .worker-panel { border-color: #67404a; background: linear-gradient(150deg, #281920, #11141b 60%); }
+  .diag-overview .diagnostics .state {
+    padding: .3rem .6rem; border-color: #74606a; border-radius: 4px;
+    background: #241c24; color: #f5e3e5; font-size: .76rem; margin: 0 .25rem .25rem 0;
+  }
+  .diag-overview .diagnostics .cohort-grid { gap: .8rem; }
+  .diag-overview .diagnostics .cohort-grid > section {
+    margin: .5rem 0 0; padding: 1rem; background: #0d1016; border: 1px solid #303640;
+  }
+  .diag-overview .diagnostics .cohort-grid h4 { margin: 0; font-size: .95rem; }
+  .diag-overview .diagnostics .cohort-row {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); gap: .5rem; margin: 0; padding: .65rem; border-radius: 3px; background: #191d25;
+    font-variant-numeric: tabular-nums;
+  }
+  .diag-overview .diagnostics .cohort-row strong { text-transform: none; letter-spacing: .02em; }
+  .diag-overview .diagnostics .workspace { display: grid; grid-template-columns: minmax(16rem, .7fr) minmax(0, 2fr); gap: 1rem; align-items: start; }
+  .diag-overview .diagnostics .workspace--no-results { grid-template-columns: minmax(0, 1fr); }
+  .diag-overview .diagnostics .workspace > section { margin: 0; }
+  .diag-overview .diagnostics .workspace h2 { font-size: 1.15rem; }
+  .diag-overview .diagnostics .fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .9rem; }
+  .diag-overview .diagnostics .field label { color: #e7e9ef; font-size: .8rem; }
+  .diag-overview .diagnostics .field input, .diag-overview .diagnostics .field select {
+    border-color: #626b78; border-radius: 3px; background: #0a0d12; color: var(--ui-text);
+  }
+  .diag-overview .diagnostics .button {
+    background: #e74650; color: #150709; border-radius: 3px; padding: .75rem 1rem;
+  }
+  .diag-overview .diagnostics .button:hover { background: #ff7b82; }
+  .diag-overview .diagnostics .notice { border-left-color: #e8ac48; background: #302719; color: #fff0cb; }
+  .diag-overview .diagnostics .event-list { display: grid; gap: .6rem; margin: 1.2rem 0 0; padding: 0; list-style: none; }
+  .diag-overview .diagnostics .event-list > li {
+    margin: 0; padding: 1rem; border: 1px solid #343b46; border-left: 2px solid #a74850;
+    border-radius: 3px; background: #0c0f15; line-height: 1.6;
+  }
+  .diag-overview .diagnostics .event-list time, .diag-overview .diagnostics .cohort-row {
+    font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: .82rem;
+  }
+  .diag-overview .diagnostics nav[aria-label="Diagnostic event pages"] { margin-bottom: 0; }
+  @media (max-width: 1100px) {
+    .diag-overview .diagnostics .snapshot-grid { grid-template-columns: minmax(0, 1fr); }
+    .diag-overview .diagnostics .workspace { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 760px) {
+    .diag-overview .diag-hero::after { opacity: .35; right: -9rem; }
+  }
+  @media (max-width: 680px) {
+    .diag-overview .diagnostics .cohort-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+</style>
+<div class="diag-command">
+  <div class="diag-command-path">Diagnostics <span aria-hidden="true">/</span> <strong>Monitoring dashboard</strong></div>
+  <div class="diag-command-actions">
+    <a href="#filter-heading">Filter events</a>
+    {% if result %}<a href="#events-heading">Diagnostic timeline</a>{% endif %}
+    <a class="diag-refresh" href="">Refresh dashboard <span aria-hidden="true">↗</span></a>
+  </div>
+</div>
+{% endblock %}
 {% block diagnostic_content %}
-<header>
+<header class="diag-hero">
+  <span class="diag-eyebrow">Diagnostics / Overview</span>
   <h1>Monitoring dashboard</h1>
-  <p class="intro">Read-only, bounded monitoring snapshots and retained diagnostic events.
-    <a href="">Refresh dashboard</a></p>
+  <p class="intro">Read-only, bounded monitoring snapshots and retained diagnostic events.</p>
 </header>
-<section class="panel" aria-labelledby="monitoring-heading">
-  <h2 id="monitoring-heading">Monitoring snapshot</h2>
-  <div class="dashboard-grid">
-    <section class="video-panel" aria-labelledby="worker-heading">
+<section class="panel snapshot" aria-labelledby="monitoring-heading">
+  <div class="diag-section-heading"><h2 id="monitoring-heading">Monitoring snapshot</h2><p>Recorded activity and creation cohorts</p></div>
+  <div class="dashboard-grid snapshot-grid">
+    <section class="video-panel worker-panel" aria-labelledby="worker-heading">
+      <span class="diag-eyebrow">Worker observation</span>
       <h3 id="worker-heading">Worker: last recorded activity</h3>
       {% if worker %}
         <p><span class="state">Observation: {{ worker.availability }}</span>
@@ -32,7 +136,8 @@
         unavailable, rotated, or incomplete.</p>
     </section>
 
-    <section class="video-panel" aria-labelledby="cohort-heading">
+    <section class="video-panel cohort-panel" aria-labelledby="cohort-heading">
+      <span class="diag-eyebrow">Current status / UTC creation day</span>
       <h3 id="cohort-heading">Run and job creation cohorts</h3>
       {% if aggregate %}
         <p><span class="state">Snapshot: {{ aggregate.availability }}</span>
@@ -54,7 +159,7 @@
         <p>At most {{ aggregate.max_rows_per_cohort }} rows are examined per cohort; the display shows at most
           {{ snapshot_group_limit }} newest day/status groups per cohort. Duration means use only valid completed
           start-to-completion samples and are paired with their sample size.</p>
-        <div class="dashboard-grid">
+        <div class="dashboard-grid cohort-grid">
           {% for name, cohort in cohorts %}
               <section aria-labelledby="{{ name|lower }}-cohort-heading">
                 <h4 id="{{ name|lower }}-cohort-heading">{{ name }} cohort</h4>
@@ -100,7 +205,9 @@
   </div>
 </section>
 
+<div class="workspace{% if not result %} workspace--no-results{% endif %}">
 <section class="panel" aria-labelledby="filter-heading">
+  <span class="diag-eyebrow">Event query</span>
   <h2 id="filter-heading">Filter events</h2>
   <p class="muted">Filters apply only to retained, sanitized structured events. Event history is bounded and may be incomplete.</p>
   <form method="get">
@@ -115,4 +222,5 @@
   </form>
 </section>
 {% if result %}{% include 'core/diagnostics_events.html' %}{% endif %}
+</div>
 {% endblock %}

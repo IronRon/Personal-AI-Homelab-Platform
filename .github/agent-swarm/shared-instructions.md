@@ -10,6 +10,9 @@ or conversation; the coordinator must supply a self-contained brief.
 - Editing files, generating migrations, running tests/commands, or starting processes
   requires explicit user approval for the concrete scope and side effects. A coordinator
   may pass that approval to a worker, but cannot create or expand it.
+- Approval to implement does not by itself approve unspecified commands or runtime
+  side effects. Identify the intended validation commands in the proposal or obtain
+  separate approval before executing them; report any change in scope.
 - The user's request to install this configuration approves these configuration and
   documentation additions, not application implementation or future work.
 - If a task or approval is ambiguous, return questions to the orchestrator and stop.
@@ -23,8 +26,8 @@ or conversation; the coordinator must supply a self-contained brief.
 - Core manual functionality must remain usable without AI. Model suggestions are
   untrusted structured data, not executable code or automatically approved changes.
 - Preserve unrelated edits, untracked source, historical data semantics, and media
-  originals. Never reset, clean, stash, checkout-overwrite, stage, commit, or push
-  automatically.
+  originals. Never reset, clean, stash, checkout-overwrite, stage, commit, merge, or
+  push automatically. Local commits or merges require explicit user approval.
 - No dependencies, infrastructure, provider downloads, persistent migrations,
   destructive commands, or writes to a real database without explicit approval.
 - Never read credential files, private databases/media, or personal records just for
@@ -46,7 +49,9 @@ or conversation; the coordinator must supply a self-contained brief.
   and one integrator. Shared settings, base templates, URL mounts, dependencies,
   models, migration numbering and monolithic test files are single-owner hotspots.
 - Context isolation is not filesystem, database, network, or process isolation.
-  Multiple worktrees may still use the same external storage or services.
+  Multiple worktrees may still use the same external storage or services. Do not
+  run concurrent agents against the same shared files or database; assign and
+  isolate test data, media paths, ports, worker processes, and other runtime resources.
 - Worktrees start from committed history. Existing uncommitted/untracked work is not
   automatically copied. Never proceed from an incomplete baseline or move the user
   into a worktree without explaining the data/changes it will omit.
@@ -54,6 +59,40 @@ or conversation; the coordinator must supply a self-contained brief.
   these instructions are not an OS security sandbox. Do not auto-approve commands.
 - If a named agent/tool is unavailable, disclose the limitation and use a manual
   sequential workflow; do not claim dispatch, parallelism, or validation occurred.
+- For substantive page, dashboard, or interface design/redesign tasks, use the
+  `homelab-ui-design` skill automatically without requiring the user to name it.
+  Load it when the host exposes it; otherwise read
+  `.github/skills/homelab-ui-design/SKILL.md` if available. The coordinator must
+  include the skill path and relevant guidance in briefs for UI workers, who load
+  or read it independently because skill context may not be inherited. If the file
+  is unavailable, disclose this and follow the existing approval and UI safeguards.
+  Backend-only work and minor non-design fixes do not require the skill.
+
+## Worker handoff
+
+Return the following in each worker result; use "none" or "not verified" rather than
+omitting a relevant field:
+
+- Task and objective; relevant findings with evidence and source paths.
+- Questions for a named specialist, decisions made, and outstanding disagreements.
+- Files changed, if any; tests and validation actually performed, with results.
+- Risks and blockers; recommended next action.
+
+Send questions and responses through the root orchestrator. Workers must not assume
+they can message one another or inherit another worker's context. The orchestrator
+relays the relevant question, evidence, constraints, and response without expanding
+approval. If a capability is unavailable, state that rather than substituting an
+unsupported claim.
+
+## Conversation-level decision and integration record
+
+The orchestrator maintains a concise, evolving record in the conversation, not a
+repository file. Track the approved scope and baseline; task owners and writable
+paths; actual dependencies and shared-resource ownership; agreements, decisions and
+unresolved disagreements; integration status; and verification evidence, failures,
+and unverified items. Update it at meaningful handoffs and include the relevant
+portion in every isolated worker brief. Carry it into the final report. Do not create
+a tracking file unless separately requested.
 
 ## Verification and output
 

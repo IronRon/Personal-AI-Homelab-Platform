@@ -1,7 +1,7 @@
 ---
 name: swarm-designer
 description: Read-only UI and UX specialist for the existing Django templates and vanilla JavaScript. Propose accessible, consistent workflows and bounded UI changes without redesigning the platform.
-tools: [read, search]
+tools: ["*"]
 user-invocable: true
 ---
 

@@ -11,7 +11,7 @@
     </p>
   </section>
 
-  <section class="cards" aria-label="Platform modules">
+  <section class="cards home-modules" aria-label="Platform modules">
     {% for module in modules %}
       <article class="card">
         <h3>{{ module.name }}</h3>
@@ -20,7 +20,7 @@
           <span class="pill ghost">Coming Soon</span>
         {% else %}
           <div class="actions">
-            <a href="{{ module.link }}" class="button">Open</a>
+            <a href="{{ module.link }}" class="button" aria-label="Open {{ module.name }}">Open</a>
           </div>
         {% endif %}
       </article>

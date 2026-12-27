@@ -1,7 +1,7 @@
 ---
 name: swarm-ai
 description: Assistant and local-AI integration specialist for Ollama transport, chat, permissions, and validated Food tools; coordinate Video drafting interfaces without making core workflows model-dependent.
-tools: [read, search, edit, execute]
+tools: ["*"]
 user-invocable: true
 ---
 
