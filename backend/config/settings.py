@@ -34,7 +34,18 @@ if not SECRET_KEY:
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = ['127.0.0.1', 'localhost']
+ALLOWED_HOSTS = [
+    '127.0.0.1',
+    'localhost',
+    'ironpc.tail07f5b2.ts.net',
+]
+
+CSRF_TRUSTED_ORIGINS = [
+    'https://ironpc.tail07f5b2.ts.net',
+]
+
+# Tailscale Serve terminates HTTPS and proxies to Django locally.
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 
 # Application definition
