@@ -2,11 +2,12 @@ from decimal import Decimal
 
 from django.test import TestCase
 from django.urls import reverse
+from apps.core.owner_test_support import OwnerTestCase
 
 from .models import MediaAsset, VideoClip, VideoJob, VideoPairing, VideoProject
 
 
-class VideoAccessibilityTests(TestCase):
+class VideoAccessibilityTests(OwnerTestCase):
     def setUp(self):
         self.project = VideoProject.objects.create(name='Accessible edits')
         self.gameplay = self.asset(MediaAsset.GAMEPLAY, 'synthetic-gameplay.mp4')

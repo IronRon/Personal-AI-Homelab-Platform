@@ -5,12 +5,14 @@ import subprocess
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import TestCase
 from unittest.mock import patch
+
+from django.test import SimpleTestCase as TestCase, override_settings
 
 from .services import graphics
 
 
+@override_settings(VIDEO_EDITOR_EXTERNAL_GRAPHICS_ENABLED=True)
 class GraphicsAdapterTests(TestCase):
     def setUp(self):
         self.root = (

@@ -215,6 +215,7 @@ class VideoJob(models.Model):
     auto_approve = models.BooleanField(default=False)
     draft_render_options = models.JSONField(default=dict, blank=True)
     draft_graphics_options = models.JSONField(default=dict, blank=True)
+    consent_manifest = models.JSONField(null=True, blank=True)
     error_message = models.TextField(blank=True)
     render_snapshot = models.JSONField(null=True, blank=True)
     render_snapshot_hash = models.CharField(max_length=64, blank=True)
@@ -265,6 +266,7 @@ class VideoJob(models.Model):
             previous = type(self).objects.filter(pk=self.pk).values(
                 'render_snapshot', 'render_snapshot_hash', 'render_snapshot_legacy',
                 'draft_render_options', 'draft_graphics_options', 'include_graphics',
+                'consent_manifest',
                 'status', 'cancel_requested_at',
                 'worker_token', 'heartbeat_at', 'lease_expires_at',
             ).first()
@@ -275,6 +277,8 @@ class VideoJob(models.Model):
                 raise ValidationError('Draft render options are immutable once queued.')
             if previous and self.include_graphics != previous['include_graphics']:
                 raise ValidationError('Draft graphics settings are immutable once queued.')
+            if previous and self.consent_manifest != previous['consent_manifest']:
+                raise ValidationError('A queued consent manifest is immutable.')
             if previous and previous['render_snapshot'] is not None:
                 if (
                     self.render_snapshot != previous['render_snapshot']
@@ -457,6 +461,44 @@ class VideoRun(GuardedWorkflowRecord):
                     and (fields is None or 'audio_levels' in fields)):
                 raise WorkflowStateConflict('Create an explicit track revision to change automatic-run audio levels.')
         return super().save(*args, **kwargs)
+
+
+class VideoCreatePreparation(models.Model):
+    """Durable one-attempt claim; uncertain attempts require operator handling."""
+
+    PREPARING = 'preparing'
+    COMMITTED = 'committed'
+    FAILED = 'failed'
+    NEEDS_ATTENTION = 'needs_attention'
+    STATUS_CHOICES = (
+        (PREPARING, 'Preparing'),
+        (COMMITTED, 'Committed'),
+        (FAILED, 'Failed before enqueue'),
+        (NEEDS_ATTENTION, 'Needs operator attention'),
+    )
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(VideoProject, on_delete=models.CASCADE, related_name='create_preparations')
+    idempotency_key = models.CharField(max_length=128)
+    caller_inputs = models.JSONField()
+    request = models.JSONField()
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES, default=PREPARING)
+    lock_device = models.CharField(max_length=32)
+    lock_inode = models.CharField(max_length=32)
+    baseline_sha256 = models.CharField(max_length=64)
+    manifest = models.JSONField(null=True, blank=True)
+    imported_asset_ids = models.JSONField(default=list)
+    imported_asset_hashes = models.JSONField(default=dict)
+    run = models.OneToOneField(
+        VideoRun, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='create_preparation',
+    )
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=('project', 'idempotency_key'),
+                                    name='video_create_preparation_key'),
+        ]
 
 
 class VideoRunPhase(GuardedWorkflowRecord):

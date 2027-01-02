@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from django.test import TestCase, override_settings
 from django.urls import reverse
+from apps.core.owner_test_support import OwnerTestCase
 
 from .forms import VideoClipForm
 from apps.assistant.services.ollama import OllamaChatResponse, OllamaConnectionError
@@ -33,7 +34,7 @@ from .services.drafting import build_draft_context, parse_draft
 from .services.jobs import run_next_job
 
 
-class VideoProjectViewTests(TestCase):
+class VideoProjectViewTests(OwnerTestCase):
     def test_project_list_loads(self):
         response = self.client.get(reverse('video_project_list'))
         self.assertEqual(response.status_code, 200)
@@ -66,7 +67,7 @@ class VideoProjectViewTests(TestCase):
         self.assertEqual(project.facecam_sync_offset_ms, 1250)
 
 
-class VideoClipTests(TestCase):
+class VideoClipTests(OwnerTestCase):
     def setUp(self):
         self.project = VideoProject.objects.create(name='Clip test')
         self.asset = MediaAsset.objects.create(
@@ -250,7 +251,7 @@ class EditPlanTests(TestCase):
             })
 
 
-class StubDraftViewTests(TestCase):
+class StubDraftViewTests(OwnerTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -315,7 +316,7 @@ class StubDraftViewTests(TestCase):
         self.assertEqual(response.status_code, 404)
 
 
-class TranscriptionTests(TestCase):
+class TranscriptionTests(OwnerTestCase):
     def setUp(self):
         self.project = VideoProject.objects.create(name='Transcription test')
         self.asset = MediaAsset.objects.create(
@@ -422,7 +423,7 @@ class TranscriptionTests(TestCase):
         self.assertFalse(Transcript.objects.filter(asset=self.asset).exists())
 
 
-class FrameExtractionTests(TestCase):
+class FrameExtractionTests(OwnerTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -552,7 +553,7 @@ class FrameExtractionTests(TestCase):
         self.assertTrue(output.read_bytes().startswith(b'\xff\xd8'))
 
 
-class AudioAnalysisTests(TestCase):
+class AudioAnalysisTests(OwnerTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -703,7 +704,7 @@ class AudioAnalysisTests(TestCase):
 
 
 @override_settings(OLLAMA_BASE_URL='http://localhost:11434', OLLAMA_MODEL='qwen3.5:4b')
-class OllamaDraftTests(TestCase):
+class OllamaDraftTests(OwnerTestCase):
     def setUp(self):
         self.project = VideoProject.objects.create(name='AI draft', facecam_sync_offset_ms=2500)
         self.asset = MediaAsset.objects.create(
@@ -743,6 +744,7 @@ class OllamaDraftTests(TestCase):
         self.assertEqual(speech['start_seconds'], '0')
         self.assertEqual(speech['end_seconds'], '0.500')
 
+    @override_settings(OLLAMA_MODEL='synthetic-review-model')
     @patch('apps.video_editor.services.drafting.OllamaService')
     def test_fake_ollama_draft_is_reviewed_before_it_can_be_added(self, mock_service):
         mock_service.return_value.get_model_capabilities.return_value = frozenset({'completion'})
@@ -758,12 +760,13 @@ class OllamaDraftTests(TestCase):
         self.assertTrue(run_next_job())
         job = VideoJob.objects.get(job_type=VideoJob.DRAFT)
         self.assertEqual(job.status, VideoJob.COMPLETED)
-        mock_service.assert_called_once_with(local_only=True)
+        mock_service.assert_called_once_with(local_only=True, model='synthetic-review-model')
         sent = mock_service.return_value.chat_messages.call_args
         self.assertIn('Synthetic spoken evidence', sent.args[0][1]['content'])
         self.assertIn('response_format', sent.kwargs)
         self.assertEqual(self.project.clips.count(), 0)
         draft = VideoDraft.objects.get(job=job)
+        self.assertEqual(draft.model_name, 'synthetic-review-model')
         suggestion = draft.suggestions.get()
         response = self.client.get(reverse('video_project_detail', args=[self.project.pk]))
         self.assertContains(response, 'A candidate')

@@ -1,5 +1,25 @@
 """Code-owned FFmpeg presets; no user-supplied filter expressions."""
 
+from django.conf import settings
+
+GRAPHICS_DISABLED_MESSAGE = (
+    'External Remotion/HyperFrames graphics are disabled; choose None or an FFmpeg card.'
+)
+
+
+class ExternalGraphicsDisabled(ValueError):
+    """Fixed, safe error for disabled optional external renderers."""
+
+
+def require_external_graphics_enabled():
+    if getattr(settings, 'VIDEO_EDITOR_EXTERNAL_GRAPHICS_ENABLED', False) is not True:
+        raise ExternalGraphicsDisabled(GRAPHICS_DISABLED_MESSAGE)
+
+
+def require_graphics_options_enabled(options):
+    if any(item is not None for item in validate_graphics_options(options).values()):
+        require_external_graphics_enabled()
+
 DEFAULT_RENDER_OPTIONS = {
     'intro': 'none',
     'outro': 'none',

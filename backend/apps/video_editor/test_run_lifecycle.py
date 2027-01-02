@@ -3,17 +3,19 @@ from unittest.mock import patch
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models.query import QuerySet
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from .models import (
     JobTerminalStateConflict, MediaAsset, VideoJob, VideoProject, VideoRun,
     VideoRunPhase, WorkflowStateConflict,
 )
+from .services import render
 from .services.jobs import (
     JobCancellationAcknowledged, cancellation_requested, complete_phase,
     request_job_cancellation, retry_phase, reusable_checkpoint, run_next_job,
     transition_phase, transition_run,
 )
+from .services.process_runner import ProcessCancelled
 
 
 class RunFoundationTests(TestCase):
@@ -274,6 +276,24 @@ class RunFoundationTests(TestCase):
         self.assertIsNotNone(job.completed_at)
         VideoJob.objects.create(project=self.project, job_type=VideoJob.RENDER)
 
+    @override_settings(VIDEO_EDITOR_EXTERNAL_GRAPHICS_ENABLED=True)
+    def test_unconfirmed_graphics_child_shutdown_keeps_cancellation_pending(self):
+        job = VideoJob.objects.create(project=self.project, job_type=VideoJob.RENDER)
+
+        def uncertain_handler(job_id):
+            render._unsupervised_graphics.get()[0] = True
+            self.assertEqual(request_job_cancellation(self.project.pk, job_id), VideoJob.RUNNING)
+            raise ProcessCancelled()
+
+        with patch.object(render, '_render_job', side_effect=uncertain_handler):
+            self.assertTrue(run_next_job())
+        job.refresh_from_db()
+        self.assertEqual(job.status, VideoJob.RUNNING)
+        self.assertIsNotNone(job.cancel_requested_at)
+        self.assertIsNone(job.completed_at)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            VideoJob.objects.create(project=self.project, job_type=VideoJob.RENDER)
+
     def test_running_draft_cancellation_retains_draft_slot(self):
         job = VideoJob.objects.create(
             project=self.project, job_type=VideoJob.DRAFT, status=VideoJob.RUNNING,
@@ -287,30 +307,43 @@ class RunFoundationTests(TestCase):
 
         def handler(job_id):
             stale = VideoJob.objects.get(pk=job_id)
-            request_job_cancellation(self.project.pk, job_id)
+            self.assertEqual(request_job_cancellation(self.project.pk, job_id), VideoJob.RUNNING)
             stale.status = VideoJob.COMPLETED
-            stale.save(update_fields=['status'])
+            with self.assertRaises(JobTerminalStateConflict) as conflict:
+                stale.save(update_fields=['status'])
+            # Propagate the rejected completion: the worker acknowledges only
+            # after this handler has fully unwound, not at cancellation request.
+            raise conflict.exception
 
         with patch('apps.video_editor.services.jobs.transcribe_job', side_effect=handler):
             run_next_job()
         job.refresh_from_db()
-        self.assertEqual(job.status, VideoJob.RUNNING)
+        self.assertEqual(job.status, VideoJob.CANCELLED)
         self.assertIsNotNone(job.cancel_requested_at)
-        self.assertIsNone(job.completed_at)
-        self.assertFalse(job.error_message)
+        self.assertIsNotNone(job.completed_at)
+        self.assertEqual(job.error_message, (
+            'The handler failed while cancellation was requested. Inspect private diagnostics.'
+        ))
 
     def test_cancel_before_failure_remains_pending_and_completion_before_cancel_wins(self):
         job = VideoJob.objects.create(project=self.project, job_type=VideoJob.TRANSCRIBE)
 
         def fails(job_id):
-            request_job_cancellation(self.project.pk, job_id)
+            self.assertEqual(request_job_cancellation(self.project.pk, job_id), VideoJob.RUNNING)
+            pending = VideoJob.objects.get(pk=job_id)
+            self.assertEqual(pending.status, VideoJob.RUNNING)
+            self.assertIsNone(pending.completed_at)
             raise RuntimeError('synthetic failure')
 
         with patch('apps.video_editor.services.jobs.transcribe_job', side_effect=fails):
             run_next_job()
         job.refresh_from_db()
-        self.assertEqual(job.status, VideoJob.RUNNING)
+        # Unlike the historical pending expectation, no handler work remains:
+        # cancellation wins the worker's ownership-fenced failure publication.
+        self.assertEqual(job.status, VideoJob.CANCELLED)
         self.assertIsNotNone(job.cancel_requested_at)
+        self.assertIsNotNone(job.completed_at)
+        self.assertNotIn('synthetic failure', job.error_message)
         done = VideoJob.objects.create(project=self.other, job_type=VideoJob.TRANSCRIBE)
 
         def completes(job_id):
@@ -324,6 +357,7 @@ class RunFoundationTests(TestCase):
         done.refresh_from_db()
         self.assertEqual(done.status, VideoJob.COMPLETED)
         self.assertIsNone(done.cancel_requested_at)
+        self.assertFalse(done.error_message)
 
     def test_failure_first_wins_and_unrequested_ack_is_failure(self):
         job = VideoJob.objects.create(project=self.project, job_type=VideoJob.TRANSCRIBE)

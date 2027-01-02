@@ -1,15 +1,21 @@
 import base64
+import hashlib
 import json
 from dataclasses import dataclass
 from decimal import Decimal
 
 from django.conf import settings
-from django.db import transaction
+from django.core.serializers.json import DjangoJSONEncoder
+from django.db import connection, transaction
+from django.db.models import F
+from django.db.models.functions import Length
 from django.utils import timezone
 
 from apps.assistant.services.ollama import OllamaService
 from apps.video_editor.models import (
-    DraftSuggestion, MediaAsset, VideoClip, VideoDraft, VideoFrame, VideoJob,
+    AudioAnalysis, AudioCue, DraftSuggestion, MediaAsset, Transcript,
+    TranscriptSegment as StoredTranscriptSegment, VideoClip, VideoDraft, VideoFrame,
+    VideoJob, VideoPairing, VideoProject,
 )
 from .edit_plans import EditPlan, EditPlanValidationError, EditSuggestion, TranscriptSegment
 from .media import storage_root
@@ -31,7 +37,23 @@ MAX_VISION_BYTES_PER_CHUNK = 2 * 1024 * 1024
 MAX_SOURCE_DURATION_SECONDS = 4 * 60 * 60
 MAX_RENDER_CLIPS = 500
 MAX_RENDER_DURATION_SECONDS = 4 * 60 * 60
+MAX_AUTO_SNAPSHOT_BYTES = 4 * 1024 * 1024
 MILLISECOND = Decimal('0.001')
+
+
+class DraftAutoApprovalError(EditPlanValidationError):
+    """Code-owned public failures, never evidence/provider/exception text."""
+    MESSAGES = {
+        'vision': 'Vision auto-approval is unavailable because frame files are mutable. Request manual review.',
+        'bounds': 'Auto-approval state exceeds the safe snapshot bounds. Request manual review.',
+        'backend': 'Auto-approval requires the supported SQLite write fence. Request manual review.',
+        'owner': 'Auto-approval ownership or consent changed. No edit was applied.',
+        'stale': 'Auto-approval inputs changed. No edit was applied. Request a new draft.',
+    }
+
+    def __init__(self, code):
+        self.public_message = self.MESSAGES[code]
+        super().__init__(self.public_message)
 
 DRAFT_SCHEMA = {
     'type': 'object',
@@ -732,27 +754,148 @@ def _validate_capabilities(service, include_vision):
     return validate_model_capabilities(service, include_vision)
 
 
-def draft_job(job_id):
+def _auto_snapshot(project_id, *, exclude_asset_ids=(), ignore_project_revision=False):
+    """Hash complete DB rows, never files; exceeding any bound fails, not truncates.
+
+    Both callers hold SQLite's writer fence. This also covers publishers which
+    replace evidence without advancing workflow_revision.
+    """
+    digest = hashlib.sha256()
+    size = count = characters = 0
+    tables = (
+        (VideoProject.objects.filter(pk=project_id), 1),
+        (MediaAsset.objects.filter(project_id=project_id).exclude(pk__in=exclude_asset_ids), MAX_RENDER_CLIPS),
+        (VideoPairing.objects.filter(gameplay_asset__project_id=project_id), MAX_RENDER_CLIPS),
+        (VideoClip.objects.filter(project_id=project_id), MAX_RENDER_CLIPS),
+        (VideoDraft.objects.filter(job__project_id=project_id), MAX_RENDER_CLIPS),
+        (DraftSuggestion.objects.filter(draft__job__project_id=project_id), MAX_EVIDENCE_ITEMS),
+        (Transcript.objects.filter(asset__project_id=project_id), MAX_RENDER_CLIPS),
+        (AudioAnalysis.objects.filter(asset__project_id=project_id), MAX_RENDER_CLIPS),
+        (StoredTranscriptSegment.objects.filter(transcript__asset__project_id=project_id), MAX_EVIDENCE_ITEMS),
+        (AudioCue.objects.filter(analysis__asset__project_id=project_id), MAX_EVIDENCE_ITEMS),
+        (VideoFrame.objects.filter(asset__project_id=project_id), MAX_EVIDENCE_ITEMS),
+    )
+    for rows, limit in tables:
+        digest.update(rows.model._meta.label.encode('ascii'))
+        fields = [field.attname for field in rows.model._meta.concrete_fields
+                  if not (ignore_project_revision and rows.model is VideoProject
+                          and field.name == 'workflow_revision')]
+        text_fields = [field.attname for field in rows.model._meta.concrete_fields
+                       if field.get_internal_type() in ('CharField', 'TextField', 'JSONField')]
+        bounded = rows.order_by('pk')[:limit + 1]
+        # Reject huge stored text/JSON before fetching it into Python. The fence
+        # keeps this length precheck and the subsequent full-row read consistent.
+        for index, lengths in enumerate(bounded.values_list(
+                'pk', *(Length(field) for field in text_fields)).iterator()):
+            count += 1
+            characters += sum(value or 0 for value in lengths[1:])
+            if index >= limit or count > MAX_EVIDENCE_ITEMS or characters > MAX_AUTO_SNAPSHOT_BYTES:
+                raise DraftAutoApprovalError('bounds')
+        for row in bounded.values(*fields).iterator():
+            encoded = json.dumps(row, cls=DjangoJSONEncoder, sort_keys=True,
+                                 separators=(',', ':'), allow_nan=False).encode('utf-8')
+            size += len(encoded)
+            if size > MAX_AUTO_SNAPSHOT_BYTES:
+                raise DraftAutoApprovalError('bounds')
+            digest.update(len(encoded).to_bytes(8, 'big'))
+            digest.update(encoded)
+    return digest.digest()
+
+
+def _auto_fence(project_id):
+    if not VideoProject.objects.filter(pk=project_id).update(workflow_revision=F('workflow_revision')):
+        raise EditPlanValidationError('Auto-approval project is unavailable.')
+
+
+def _auto_manifest(job):
+    """Capture DB evidence and request options while holding the SQLite writer fence."""
+    model = settings.OLLAMA_MODEL
+    if not isinstance(model, str) or not model.strip() or len(model) > 255:
+        raise EditPlanValidationError('Configure a valid Ollama model name.')
+    return {
+        'version': 1, 'project_id': str(job.project_id), 'asset_id': job.asset_id,
+        'auto_approve': job.auto_approve, 'include_vision': job.include_vision,
+        'include_graphics': job.include_graphics, 'render_options': job.draft_render_options,
+        'graphics_options': job.draft_graphics_options, 'model': model,
+        'evidence_sha256': _auto_snapshot(job.project_id).hex(),
+    }
+
+
+def _auto_manifest_matches(job):
+    try:
+        return (isinstance(job.consent_manifest, dict)
+                and json.dumps(job.consent_manifest, sort_keys=True, allow_nan=False)
+                == json.dumps(_auto_manifest(job), sort_keys=True, allow_nan=False))
+    except (TypeError, ValueError):
+        return False
+
+
+def _job_inputs(job):
+    return (job.project_id, job.asset_id, job.phase_id, job.job_type, job.auto_approve,
+            job.include_vision, job.include_graphics, job.draft_render_options,
+            job.draft_graphics_options, job.consent_manifest, job.worker_token, job.started_at)
+
+
+def _validate_auto_owner(current, original):
+    if current.cancel_requested_at is not None:
+        from .jobs import JobCancellationAcknowledged
+        raise JobCancellationAcknowledged()
+    if (current.status != VideoJob.RUNNING or not current.worker_token
+            or current.lease_expires_at is None or current.lease_expires_at <= timezone.now()
+            or not current.auto_approve or current.phase_id is not None
+            or current.job_type != VideoJob.DRAFT or _job_inputs(current) != _job_inputs(original)):
+        raise DraftAutoApprovalError('owner')
+
+
+def draft_job(job_id, *, worker_token=None):
     job = VideoJob.objects.select_related('asset', 'project').get(pk=job_id)
+    if job.status == VideoJob.COMPLETED:
+        return  # A lost worker response must not apply suggestions twice.
+    if job.asset is None:
+        raise EditPlanValidationError('The draft job has no gameplay recording.')
+    from .render_options import require_graphics_options_enabled
+    require_graphics_options_enabled(
+        None if job.draft_graphics_options == {} else job.draft_graphics_options
+    )
+    if job.auto_approve:
+        if not worker_token or worker_token != job.worker_token:
+            raise DraftAutoApprovalError('owner')
+        if job.include_vision:
+            raise DraftAutoApprovalError('vision')
+        if connection.vendor != 'sqlite':
+            raise DraftAutoApprovalError('backend')
+        with transaction.atomic():
+            _auto_fence(job.project_id)
+            current = VideoJob.objects.select_related('asset', 'project').get(pk=job.pk)
+            _validate_auto_owner(current, job)
+            job = current
+            if not _auto_manifest_matches(job):
+                raise DraftAutoApprovalError('stale')
+            # Non-vision chunk preparation is exclusively database-backed.
+            chunks, transcript, warnings, pairing = build_draft_chunks(
+                job.project, job.asset, include_vision=False,
+            )
+    else:
+        chunks, transcript, warnings, pairing = build_draft_chunks(
+            job.project, job.asset, include_vision=job.include_vision,
+        )
     render_options = validate_render_options(job.draft_render_options)
     graphics_options = validate_graphics_options(
         None if job.draft_graphics_options == {} else job.draft_graphics_options
     )
-    if job.asset is None:
-        raise EditPlanValidationError('The draft job has no gameplay recording.')
-    chunks, transcript, warnings, pairing = build_draft_chunks(
-        job.project, job.asset, include_vision=job.include_vision,
-    )
+    require_graphics_options_enabled(graphics_options)
     model_name = settings.OLLAMA_MODEL
     if not isinstance(model_name, str) or not model_name.strip() or len(model_name) > 255:
         raise EditPlanValidationError('Configure a valid Ollama model name.')
-    service = OllamaService(local_only=True)
+    service = OllamaService(local_only=True, model=model_name)
     _validate_capabilities(service, job.include_vision)
     suggestions = []
     global_proposal = None
     targeted_effects = []
     targeted_transitions = []
     for index, chunk in enumerate(chunks, start=1):
+        if job.auto_approve:
+            _validate_auto_owner(VideoJob.objects.get(pk=job.pk), job)
         job.message = f'Analyzing evidence chunk {index} of {len(chunks)}'
         job.progress = min(90, 5 + (index - 1) * 85 // len(chunks))
         job.save(update_fields=['message', 'progress'])
@@ -817,6 +960,15 @@ def draft_job(job_id):
 
     with transaction.atomic():
         if job.auto_approve:
+            _auto_fence(job.project_id)
+            current = VideoJob.objects.select_related('asset', 'project').get(pk=job.pk)
+            if current.status == VideoJob.COMPLETED:
+                return
+            _validate_auto_owner(current, job)
+            if not _auto_manifest_matches(current):
+                raise DraftAutoApprovalError('stale')
+            _validate_auto_owner(current, job)
+            job = current
             lock_project(job.project_id)
         blocked_reason = _targeted_style_block_reason(plan.suggestions, render_proposal)
         if job.auto_approve and not blocked_reason:

@@ -2,14 +2,20 @@
 import hashlib
 import json
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
+from html.parser import HTMLParser
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 from uuid import uuid4
 
 from django.test import Client, TestCase, override_settings
+from django.db import OperationalError, close_old_connections, connection
+from django.db.models.query import QuerySet
 from django.urls import reverse
+from apps.core.owner_test_support import OwnerClient as Client, OwnerTestCase, OwnerTransactionTestCase
 
 from apps.assistant.services.ollama import OllamaChatResponse
 from .models import VideoJob, VideoProject, VideoRun
@@ -34,7 +40,7 @@ class FakeVision:
         }]}))
 
 
-class GuidedRunUITests(TestCase):
+class GuidedRunUITests(OwnerTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='guided-ui-')
         self.addCleanup(temporary.cleanup)
@@ -74,7 +80,8 @@ class GuidedRunUITests(TestCase):
     def frame(self, source, timestamp, output, *, cancel_check):
         output.write_bytes(b'\xff\xd8synthetic frame')
 
-    def render(self, run, job, *, snapshot_adapter, attempt):
+    def render(self, run, job, *, snapshot_adapter, attempt, validate_consent_locked=None,
+               validate_consent_unlocked=None):
         snapshot_adapter(run)
         output = run_output_path(run.project_id, run.pk, attempt)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -99,6 +106,19 @@ class GuidedRunUITests(TestCase):
         run.refresh_from_db()
         self.assertEqual(run.status, VideoRun.COMPLETED, run.safe_error)
         return run
+
+    def test_create_replay_does_not_need_inbox_after_lost_response(self):
+        name = self.source('gameplay.mp4')
+        url = self.url('video_guided_runs')
+        payload = {'recordings': [name], 'target_seconds': '10', 'idempotency_key': str(uuid4())}
+        first = self.client.post(url, payload)
+        self.assertEqual(first.status_code, 302)
+        (self.inbox / name).unlink()
+        with patch('apps.video_editor.views.list_inbox_files', side_effect=AssertionError('inbox read')):
+            replay = self.client.post(url, payload)
+        self.assertEqual(replay.status_code, 302)
+        self.assertEqual(replay.url, first.url)
+        self.assertEqual(VideoRun.objects.count(), 1)
 
     def test_create_requires_post_csrf_and_explicit_authorizes_once(self):
         name = self.source('gameplay.mp4')
@@ -176,7 +196,7 @@ class GuidedRunUITests(TestCase):
         response = self.client.get(self.url('video_guided_run_status', run))
         self.assertEqual(response.status_code, 200)
         self.assertNotIn('/private/path', response.content.decode())
-        self.assertEqual(response['Cache-Control'], 'no-store')
+        self.assertIn('no-store', response['Cache-Control'])
         self.assertEqual(set(response.json()), {
             'id', 'status', 'revision', 'message', 'progress', 'warnings', 'error',
             'created_at', 'started_at', 'completed_at', 'decision', 'flags', 'phases',
@@ -316,3 +336,233 @@ class GuidedRunUITests(TestCase):
         self.assertContains(response, 'End must be after start.')
         self.assertContains(response, 'aria-invalid="true"')
         self.assertEqual(self.project.runs.count(), 1)
+
+
+class GuidedAmbiguousCreateUITests(OwnerTransactionTestCase):
+    def checked_recordings(self, response):
+        class Inputs(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.selected = []
+
+            def handle_starttag(self, tag, attrs):
+                fields = dict(attrs)
+                if tag == 'input' and fields.get('name') == 'recordings' and 'checked' in fields:
+                    self.selected.append(fields.get('value'))
+
+        parser = Inputs()
+        parser.feed(response.content.decode())
+        return parser.selected
+
+    def test_same_key_extra_unavailable_choice_is_preserved_and_not_executed(self):
+        temporary = tempfile.TemporaryDirectory(prefix='guided-ui-conflict-')
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        inbox = root / 'inbox'
+        inbox.mkdir()
+        (inbox / 'gameplay.mp4').write_bytes(b'synthetic recording')
+        with override_settings(VIDEO_EDITOR_STORAGE_ROOT=root, VIDEO_EDITOR_INBOX=inbox,
+                               OLLAMA_MODEL='fake-local-vision'):
+            project = VideoProject.objects.create(name='Synthetic', target_duration_seconds=10)
+            url = reverse('video_guided_runs', kwargs={'project_id': project.pk})
+            original = {'recordings': ['gameplay.mp4'], 'target_seconds': '10',
+                        'idempotency_key': str(uuid4())}
+            first = self.client.post(url, original)
+            self.assertEqual(first.status_code, 302)
+            changed = {**original, 'recordings': ['missing.mp4', 'gameplay.mp4']}
+            with patch.object(auto, 'create_automated_run', side_effect=AssertionError('unexpected Create')):
+                response = self.client.post(url, changed)
+                self.assertContains(response, 'already used with different recordings')
+                self.assertEqual(self.checked_recordings(response), changed['recordings'])
+                self.assertEqual(response.context['form'].data['idempotency_key'], original['idempotency_key'])
+                self.assertEqual(response.context['form'].data['target_seconds'], original['target_seconds'])
+                again = self.client.post(url, {
+                    **changed, 'recordings': self.checked_recordings(response),
+                })
+                self.assertContains(again, 'already used with different recordings')
+                self.assertEqual(self.checked_recordings(again), changed['recordings'])
+            replay = self.client.post(url, original)
+            self.assertEqual(replay.status_code, 302)
+            self.assertEqual(replay.url, first.url)
+            self.assertEqual(VideoRun.objects.count(), 1)
+            self.assertEqual(VideoJob.objects.count(), 1)
+
+    def test_inbox_failure_preserves_inflight_request_without_executing_again(self):
+        temporary = tempfile.TemporaryDirectory(prefix='guided-ui-inbox-')
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        inbox = root / 'inbox'
+        inbox.mkdir()
+        (inbox / 'gameplay.mp4').write_bytes(b'synthetic recording')
+        with override_settings(VIDEO_EDITOR_STORAGE_ROOT=root, VIDEO_EDITOR_INBOX=inbox,
+                               OLLAMA_MODEL='fake-local-vision'):
+            project = VideoProject.objects.create(name='Synthetic', target_duration_seconds=10)
+            url = reverse('video_guided_runs', kwargs={'project_id': project.pk})
+            payload = {'recordings': ['gameplay.mp4'], 'target_seconds': '10',
+                       'idempotency_key': str(uuid4())}
+            owner = Client()
+            started, release = Event(), Event()
+            capture = auto.create_preparation.capture_sources
+
+            def slow(*args, **kwargs):
+                started.set()
+                if not release.wait(10):
+                    raise AssertionError('test did not release source observation')
+                return capture(*args, **kwargs)
+
+            def submit():
+                close_old_connections()
+                try:
+                    return owner.post(url, payload)
+                finally:
+                    close_old_connections()
+
+            with patch.object(auto.create_preparation, 'capture_sources', side_effect=slow):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(submit)
+                    try:
+                        self.assertTrue(started.wait(10))
+                        with patch('apps.video_editor.views.list_inbox_files',
+                                   side_effect=OSError('private synthetic inbox')), \
+                             patch.object(auto, 'create_automated_run',
+                                          side_effect=AssertionError('unexpected Create')):
+                            response = self.client.post(url, payload)
+                            csrf = Client(enforce_csrf_checks=True)
+                            self.assertEqual(csrf.post(url, payload).status_code, 403)
+                            anonymous = Client(authenticate=False)
+                            self.assertIn(anonymous.post(url, payload).status_code, (302, 401, 403))
+                        self.assertContains(response, 'The outcome is unknown')
+                        self.assertContains(response, 'inbox is unavailable')
+                        self.assertNotContains(response, 'private synthetic inbox')
+                        self.assertEqual(self.checked_recordings(response), payload['recordings'])
+                        self.assertEqual(response.context['form'].data['idempotency_key'],
+                                         payload['idempotency_key'])
+                        self.assertEqual(response.context['form'].data['target_seconds'], payload['target_seconds'])
+                    finally:
+                        release.set()
+                    first = future.result(timeout=10)
+            self.assertEqual(first.status_code, 302)
+            replay = self.client.post(url, payload)
+            self.assertEqual(replay.status_code, 302)
+            self.assertEqual(replay.url, first.url)
+            self.assertEqual(VideoRun.objects.count(), 1)
+            self.assertEqual(VideoJob.objects.count(), 1)
+
+    def test_unavailable_submitted_choice_is_escaped_preserved_and_not_executed(self):
+        temporary = tempfile.TemporaryDirectory(prefix='guided-ui-missing-')
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        inbox = root / 'inbox'
+        inbox.mkdir()
+        with override_settings(VIDEO_EDITOR_STORAGE_ROOT=root, VIDEO_EDITOR_INBOX=inbox,
+                               OLLAMA_MODEL='fake-local-vision'):
+            project = VideoProject.objects.create(name='Synthetic', target_duration_seconds=10)
+            url = reverse('video_guided_runs', kwargs={'project_id': project.pk})
+            payload = {'recordings': ['<script>synthetic</script>.mp4'], 'target_seconds': '10',
+                       'idempotency_key': str(uuid4())}
+            with patch.object(auto, 'create_automated_run', side_effect=AssertionError('unexpected Create')):
+                response = self.client.post(url, payload)
+            self.assertContains(response, 'Some submitted recordings are unavailable')
+            self.assertNotContains(response, '<script>synthetic</script>')
+            self.assertEqual(self.checked_recordings(response), payload['recordings'])
+            self.assertEqual(response.context['form'].data['idempotency_key'], payload['idempotency_key'])
+            self.assertFalse(VideoRun.objects.exists())
+
+    def test_confirmed_preparation_failure_is_not_described_as_unknown(self):
+        temporary = tempfile.TemporaryDirectory(prefix='guided-ui-failed-')
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        inbox = root / 'inbox'
+        inbox.mkdir()
+        (inbox / 'gameplay.mp4').write_bytes(b'synthetic recording')
+        with override_settings(VIDEO_EDITOR_STORAGE_ROOT=root, VIDEO_EDITOR_INBOX=inbox,
+                               OLLAMA_MODEL='fake-local-vision'):
+            project = VideoProject.objects.create(name='Synthetic', target_duration_seconds=10)
+            url = reverse('video_guided_runs', kwargs={'project_id': project.pk})
+            payload = {'recordings': ['gameplay.mp4'], 'target_seconds': '10',
+                       'idempotency_key': str(uuid4())}
+            with patch.object(auto.create_preparation, 'prepare_sources',
+                              side_effect=auto.create_preparation.PreparationError('private synthetic error')):
+                response = self.client.post(url, payload)
+            self.assertContains(response, 'recovery_required')
+            self.assertNotContains(response, 'The outcome is unknown')
+            self.assertNotContains(response, 'private synthetic error')
+            self.assertEqual(response.context['form'].data.getlist('recordings'), payload['recordings'])
+            self.assertEqual(response.context['form'].data['idempotency_key'], payload['idempotency_key'])
+            self.assertFalse(VideoRun.objects.exists())
+            again = self.client.post(url, payload)
+            self.assertContains(again, 'recovery_required')
+            self.assertFalse(VideoRun.objects.exists())
+
+    def test_committed_run_then_database_error_preserves_retry_payload_and_key(self):
+        temporary = tempfile.TemporaryDirectory(prefix='guided-ui-ambiguous-')
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        inbox = root / 'inbox'
+        inbox.mkdir()
+        (inbox / 'gameplay.mp4').write_bytes(b'synthetic recording')
+        with override_settings(VIDEO_EDITOR_STORAGE_ROOT=root, VIDEO_EDITOR_INBOX=inbox,
+                               OLLAMA_MODEL='fake-local-vision'):
+            project = VideoProject.objects.create(name='Synthetic', target_duration_seconds=10)
+            url = reverse('video_guided_runs', kwargs={'project_id': project.pk})
+            payload = {'recordings': ['gameplay.mp4'], 'target_seconds': '10',
+                       'idempotency_key': str(uuid4())}
+            real_create = auto.create_automated_run
+
+            def committed_then_error(*args, **kwargs):
+                self.assertFalse(connection.in_atomic_block)
+                run = real_create(*args, **kwargs)
+                self.assertFalse(connection.in_atomic_block)
+                self.assertTrue(VideoRun.objects.filter(pk=run.pk).exists())
+                raise OperationalError('private synthetic database error')
+
+            with patch.object(auto, 'create_automated_run', side_effect=committed_then_error):
+                response = self.client.post(url, payload)
+            self.assertContains(response, 'The outcome is unknown')
+            self.assertContains(response, 'Retry this unchanged form with the same key')
+            self.assertContains(response, f'value="{payload["idempotency_key"]}"')
+            self.assertNotContains(response, 'private synthetic database error')
+            form = response.context['form']
+            self.assertEqual(form.data.getlist('recordings'), payload['recordings'])
+            self.assertEqual(form.data['target_seconds'], payload['target_seconds'])
+            self.assertEqual(form.data['idempotency_key'], payload['idempotency_key'])
+            with patch.object(auto, 'create_automated_run', wraps=real_create) as retry:
+                replay = self.client.post(url, payload)
+            self.assertEqual(replay.status_code, 302)
+            self.assertEqual(retry.call_args.kwargs['idempotency_key'], payload['idempotency_key'])
+            run = VideoRun.objects.get()
+            self.assertIn(str(run.pk), replay['Location'])
+            self.assertEqual(VideoJob.objects.filter(phase__run=run).count(), 1)
+
+    def test_lookup_outage_keeps_bound_input_without_starting_create(self):
+        temporary = tempfile.TemporaryDirectory(prefix='guided-ui-lookup-')
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        inbox = root / 'inbox'
+        inbox.mkdir()
+        (inbox / 'gameplay.mp4').write_bytes(b'synthetic recording')
+        with override_settings(VIDEO_EDITOR_STORAGE_ROOT=root, VIDEO_EDITOR_INBOX=inbox,
+                               OLLAMA_MODEL='fake-local-vision'):
+            project = VideoProject.objects.create(name='Synthetic', target_duration_seconds=10)
+            url = reverse('video_guided_runs', kwargs={'project_id': project.pk})
+            payload = {'recordings': ['gameplay.mp4'], 'target_seconds': '10',
+                       'idempotency_key': str(uuid4())}
+            first = QuerySet.first
+
+            def unavailable(queryset):
+                if queryset.model is VideoRun:
+                    raise OperationalError('private synthetic lookup failure')
+                return first(queryset)
+
+            with patch.object(QuerySet, 'first', unavailable), \
+                 patch.object(auto, 'create_automated_run', side_effect=AssertionError('unexpected Create')):
+                response = self.client.post(url, payload)
+            self.assertContains(response, 'The outcome is unknown')
+            self.assertContains(response, f'value="{payload["idempotency_key"]}"')
+            self.assertNotContains(response, 'private synthetic lookup failure')
+            self.assertEqual(response.context['form'].data.getlist('recordings'), payload['recordings'])
+            self.assertEqual(response.context['form'].data['target_seconds'], payload['target_seconds'])
+            self.assertFalse(VideoRun.objects.exists())
+            replay = self.client.post(url, payload)
+            self.assertEqual(replay.status_code, 302)
+            self.assertEqual(VideoRun.objects.count(), 1)

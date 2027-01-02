@@ -614,7 +614,11 @@ class RetentionTests(SimpleTestCase):
         (self.directory / 'events.jsonl.5').write_bytes(self.row(hours=100))
         (self.directory / 'events.jsonl.1').write_bytes(self.row('CRITICAL', 1))
         output = io.StringIO()
-        call_command('maintain_diagnostics', '--apply', '--max-ticks', '10', stdout=output)
+        with mock.patch(
+            'apps.core.management.commands.maintain_diagnostics.maintain_diagnostics_tick',
+            side_effect=lambda **kwargs: r.maintain_diagnostics_tick(now=self.now, **kwargs),
+        ):
+            call_command('maintain_diagnostics', '--apply', '--max-ticks', '10', stdout=output)
         results = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(sum(result['expired_committed'] or 0 for result in results), 2)
         self.assertFalse(results[-1]['remaining_work'])

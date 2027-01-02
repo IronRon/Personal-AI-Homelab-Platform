@@ -1,4 +1,5 @@
 """Validated Food write operations. These are invoked only after UI confirmation."""
+import json
 from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import ValidationError
@@ -8,6 +9,28 @@ from django.db.models import Sum
 from apps.food.models import ConsumptionEntry, FoodItem, Recipe, RecipeIngredient, MealPrepBatch
 from apps.food.services.consumption import create_consumption_entry, create_batch_consumption_entry
 from apps.food.services.meal_prep import BatchIngredientInput, create_meal_prep_batch
+
+
+class FoodPreviewConflict(ValueError):
+    """The owner did not review the complete, currently validated change."""
+
+
+def require_reviewed_food_preview(name, args, reviewed_preview):
+    """Never upgrade an old preview at confirmation, including direct POSTs."""
+    current = validate_food_write_tool(name, args)
+    # Compare JSON types too (Python equality treats True and 1 as equal).
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    try:
+        matches = isinstance(reviewed_preview, dict) and canonical(reviewed_preview) == canonical(current)
+    except (ValueError, TypeError):
+        matches = False
+    if not matches:
+        raise FoodPreviewConflict(
+            "The reviewed Food preview has changed or is incomplete. "
+            "Cancel this proposal and regenerate it; nothing was applied."
+        )
+    return current
 
 
 def _text(args, key, *, required=True, maximum=200):
@@ -94,17 +117,19 @@ def validate_food_write_tool(name, args):
             raise ValueError("item_type must be 'ingredient' or 'product'.")
         if args.get("nutrition_basis_unit") not in (FoodItem.GRAMS, FoodItem.MILLILITRES):
             raise ValueError("nutrition_basis_unit must be 'g' or 'ml'.")
+        nutrition = {}
         for key in ("calories_per_100", "protein_per_100", "carbohydrates_per_100", "fat_per_100"):
-            _decimal(args, key, required=False)
+            value = _decimal(args, key, required=False)
+            nutrition[key] = str(value) if value is not None else None
         _text(args, "brand", required=False, maximum=120)
         _text(args, "nutrition_source", required=False, maximum=120)
-        return {"name": _text(args, "name"), "brand": args.get("brand", "").strip(), "type": args["item_type"], "unit": args["nutrition_basis_unit"], "nutrition": {k: args.get(k) for k in ("calories_per_100", "protein_per_100", "carbohydrates_per_100", "fat_per_100")}}
+        return {"name": _text(args, "name"), "brand": _text(args, "brand", required=False, maximum=120), "type": args["item_type"], "unit": args["nutrition_basis_unit"], "nutrition": nutrition, "nutrition_source": _text(args, "nutrition_source", required=False, maximum=120)}
 
     if name == "create_recipe":
         if set(args) - {"name", "instructions", "ingredients"}:
             raise ValueError("Unexpected arguments for create_recipe.")
         name_value = _text(args, "name")
-        _text(args, "instructions", required=False, maximum=4000)
+        instructions = _text(args, "instructions", required=False, maximum=4000)
         ingredients = args.get("ingredients")
         if not isinstance(ingredients, list) or not ingredients or len(ingredients) > 30:
             raise ValueError("A recipe needs between 1 and 30 ingredients.")
@@ -118,7 +143,7 @@ def validate_food_write_tool(name, args):
             if unit != item.nutrition_basis_unit:
                 raise ValueError(f"Unit for {item} must be {item.nutrition_basis_unit}.")
             preview.append({"food_item_id": item.pk, "name": str(item), "quantity": str(quantity), "unit": unit})
-        return {"name": name_value, "ingredients": preview}
+        return {"name": name_value, "instructions": instructions, "ingredients": preview}
 
     if name == "create_meal_prep_batch":
         if set(args) - {"name", "recipe_id", "yield_quantity", "yield_unit"}:
@@ -135,7 +160,7 @@ def validate_food_write_tool(name, args):
         ingredients = list(recipe.ingredients.all())
         if not ingredients:
             raise ValueError("The selected recipe has no ingredients.")
-        return {"name": _text(args, "name"), "recipe_id": recipe.pk, "recipe_name": recipe.name, "yield_quantity": str(quantity), "yield_unit": unit, "ingredients": [{"name": str(row.food_item), "quantity": str(row.quantity), "unit": row.unit} for row in ingredients]}
+        return {"name": _text(args, "name"), "recipe_id": recipe.pk, "recipe_name": recipe.name, "yield_quantity": str(quantity), "yield_unit": unit, "ingredients": [{"food_item_id": row.food_item_id, "name": str(row.food_item), "quantity": str(row.quantity), "unit": row.unit, "price_observation_id": row.price_observation_id} for row in ingredients]}
 
     if name == "log_food_consumption":
         if set(args) - {"food_item_id", "quantity", "unit", "meal_category"}:
@@ -148,7 +173,7 @@ def validate_food_write_tool(name, args):
         category = args.get("meal_category", "")
         if category not in ("", "breakfast", "lunch", "dinner", "snack"):
             raise ValueError("meal_category must be breakfast, lunch, dinner, snack or blank.")
-        return {"food_item_id": item.pk, "name": str(item), "quantity": str(quantity), "unit": unit, "meal_category": category or "unspecified"}
+        return {"food_item_id": item.pk, "name": str(item), "quantity": str(quantity), "unit": unit, "meal_category": category}
 
     if name == "log_meal_prep_portion":
         if set(args) - {"batch_id", "quantity", "unit", "meal_category"}:
@@ -167,7 +192,7 @@ def validate_food_write_tool(name, args):
         category = args.get("meal_category", "")
         if category not in ("", "breakfast", "lunch", "dinner", "snack"):
             raise ValueError("meal_category must be breakfast, lunch, dinner, snack or blank.")
-        return {"batch_id": batch.pk, "name": batch.name, "quantity": str(quantity), "unit": unit, "meal_category": category or "unspecified"}
+        return {"batch_id": batch.pk, "name": batch.name, "quantity": str(quantity), "unit": unit, "meal_category": category, "remaining_quantity": str(remaining)}
 
     if name == "update_food_item":
         allowed = {"food_item_id", "name", "item_type", "brand", "nutrition_basis_unit", "calories_per_100", "protein_per_100", "carbohydrates_per_100", "fat_per_100", "nutrition_source"}
@@ -228,9 +253,17 @@ def validate_food_write_tool(name, args):
         if "instructions" in args:
             changes["instructions"] = _text(args, "instructions", required=False, maximum=4000)
         preview = {"recipe_id": recipe.pk, "current_name": recipe.name, "proposed": changes}
+        if "instructions" in args:
+            preview["current_instructions"] = recipe.instructions
         if "ingredients" in args:
             preview["proposed_ingredients"] = _validate_recipe_ingredients(args["ingredients"])
             preview["existing_ingredient_count"] = recipe.ingredients.count()
+            preview["current_ingredients"] = [
+                {"food_item_id": row.food_item_id, "name": str(row.food_item),
+                 "quantity": str(row.quantity), "unit": row.unit,
+                 "price_observation_id": row.price_observation_id}
+                for row in recipe.ingredients.select_related("food_item")
+            ]
         return preview
 
     if name == "delete_recipe":

@@ -29,6 +29,8 @@ class LifecycleDiagnosticTests(TransactionTestCase):
         temporary = tempfile.TemporaryDirectory(prefix='video-diagnostics-')
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
+        (self.root / 'inbox').mkdir()
+        (self.root / 'inbox' / 'ambiguous.mp4').write_bytes(b'synthetic recording')
         settings = override_settings(
             VIDEO_EDITOR_STORAGE_ROOT=self.root, VIDEO_EDITOR_INBOX=self.root / 'inbox',
             DIAGNOSTICS_DIR=self.root / 'diagnostics', OLLAMA_MODEL='fake',
@@ -60,7 +62,10 @@ class LifecycleDiagnosticTests(TransactionTestCase):
     def test_queue_decision_correlation_and_rollback(self):
         with self.assertRaises(RuntimeError):
             with transaction.atomic():
-                self.create()
+                run = VideoRun.objects.create(project=self.project, idempotency_key='rollback',
+                                              auto_authorized=True)
+                phase = VideoRunPhase.objects.create(run=run, name='import', position=0)
+                auto._queue(run, phase)
                 raise RuntimeError('rollback')
         self.assertEqual(self.events, [])
         run = self.create()
@@ -585,13 +590,15 @@ class ProcessDiagnosticTests(TransactionTestCase):
         with patch.object(process_runner.subprocess, 'Popen', side_effect=start), \
              patch.object(process_runner.os, 'killpg', side_effect=send), \
              patch.object(process_runner, 'log_event', side_effect=lambda event, *a, **k: calls.append(event)):
-            with self.assertRaises(PermissionError) as caught:
+            with self.assertRaises(process_runner.ProcessShutdownUnconfirmed) as caught:
                 process_runner.run_process(
                     [sys.executable, '-c', 'import time; time.sleep(10)'],
                     cancel_check=cancel_check, grace_seconds=0, poll_seconds=.01,
                 )
-        self.assertIs(caught.exception, denied)
-        self.assertEqual(calls, ['process.started'])
+        # Retain the actual syscall error, but propagate a distinct outcome so
+        # neither standalone nor guided handlers can acknowledge cancellation.
+        self.assertIs(caught.exception.__cause__, denied)
+        self.assertEqual(calls, ['process.started', 'process.failed'])
         self.assertIsNotNone(children[0].returncode)
         self.assertTrue(children[0].stderr.closed)
         if os.name == 'posix':

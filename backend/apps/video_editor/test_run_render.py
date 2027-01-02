@@ -457,6 +457,7 @@ class RunRenderContractTests(RenderFixture, TestCase):
         self.assertEqual(job.status, VideoJob.CANCELLED)
         self.assertFalse(job.output_relative_path)
 
+    @override_settings(VIDEO_EDITOR_EXTERNAL_GRAPHICS_ENABLED=True)
     def test_unsupervised_graphics_cancellation_is_never_acknowledged(self):
         job = self.manual_job(graphics={
             'intro': {'preset_id': 'remotion.pulse', 'duration_seconds': 1}, 'outro': None,
@@ -705,6 +706,47 @@ class PersistedRunRenderTests(RenderFixture, TransactionTestCase):
         self.assertIsNone(job.output_sha256)
         self.assertFalse(list(self.root.rglob('attempt-*.mp4')))
         self.assertFalse(list(self.root.rglob('.render-*')))
+
+    def test_consent_recheck_failure_rolls_back_output_publication(self):
+        _, run, _, job = self.make_run()
+
+        def reject(current):
+            self.assertTrue(connection.in_atomic_block)
+            self.assertEqual(current.pk, run.pk)
+            raise RuntimeError('synthetic consent drift')
+
+        with self.assertRaisesRegex(RuntimeError, 'consent drift'):
+            self.fake_render(None, entry=lambda: render_video_run(
+                run, job, snapshot_adapter=self.adapt, attempt=1,
+                validate_consent_locked=reject,
+            ))
+        job.refresh_from_db()
+        self.assertEqual(job.status, VideoJob.RUNNING)
+        self.assertFalse(job.output_relative_path)
+        self.assertFalse(list(self.root.rglob('attempt-*.mp4')))
+
+    def test_automatic_run_cannot_render_without_consent_rechecks(self):
+        _, run, _, job = self.make_run()
+        VideoRun.objects.filter(pk=run.pk).update(auto_authorized=True)
+        with self.assertRaisesRegex(ValueError, 'requires both consent'):
+            self.call_entry(run, job)
+        self.assertFalse(list(self.root.rglob('attempt-*.mp4')))
+
+    def test_source_recheck_runs_outside_transaction_before_publication(self):
+        _, run, _, job = self.make_run()
+
+        def reject():
+            self.assertFalse(connection.in_atomic_block)
+            raise RuntimeError('synthetic source drift')
+
+        with self.assertRaisesRegex(RuntimeError, 'source drift'):
+            self.fake_render(None, entry=lambda: render_video_run(
+                run, job, snapshot_adapter=self.adapt, attempt=1,
+                validate_consent_unlocked=reject,
+            ))
+        job.refresh_from_db()
+        self.assertEqual(job.status, VideoJob.RUNNING)
+        self.assertFalse(list(self.root.rglob('attempt-*.mp4')))
 
     def test_commit_failure_removes_artifact_and_preserves_job(self):
         _, run, _, job = self.make_run()

@@ -1,8 +1,9 @@
-from django.urls import path
+from django.urls import include, path
 
 from . import views
 
 urlpatterns = [
+    path("api/persistent/", include("apps.assistant.api.urls", namespace="assistant_persistent")),
     path("", views.chat_page, name="assistant_chat"),
     path("api/chat/", views.chat_api, name="assistant_chat_api"),
     path("api/models/", views.models_api, name="assistant_models_api"),

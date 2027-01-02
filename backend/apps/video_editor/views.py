@@ -1,5 +1,7 @@
 from pathlib import Path
+from contextlib import ExitStack
 from functools import wraps
+from uuid import UUID
 import hashlib
 import hmac
 import os
@@ -33,6 +35,9 @@ from .services.jobs import LEGACY_JOB_FAILURE_MESSAGE, QueueConflict, enqueue_au
 from .services.media import import_from_inbox, list_inbox_files, storage_root
 from .services.pairing import assess_pair_confidence, suggest_facecam_pair
 from .services.run_render import run_output_path
+from .services.render_options import (
+    ExternalGraphicsDisabled, GRAPHICS_DISABLED_MESSAGE, require_graphics_options_enabled,
+)
 from .services.transcription import transcript_to_srt
 from .services.workflow import lock_project, next_clip_position
 
@@ -119,31 +124,94 @@ def how_it_works(request):
 @require_http_methods(['GET', 'POST'])
 def guided_runs(request, project_id):
     project = get_object_or_404(VideoProject, pk=project_id)
-    try:
-        files = list_inbox_files()
-    except OSError:
-        return HttpResponse('The video inbox is unavailable. Check local storage and try again.', status=503)
+    previous_names = None
+    blocked_message = None
+    submitted_names = request.POST.getlist('recordings') if request.method == 'POST' else []
+    unknown_message = (
+        'The outcome is unknown: the run may already be queued. Do not refresh or start a new Create. '
+        'Retry this unchanged form with the same key; if the outcome remains unknown, contact an operator.'
+    )
+    if request.method == 'POST':
+        try:
+            key = str(UUID(request.POST.get('idempotency_key', '')))
+        except (ValueError, AttributeError):
+            key = None
+        if key:
+            try:
+                existing = project.runs.filter(idempotency_key=key).first()
+                preparation = project.create_preparations.filter(idempotency_key=key).first() if not existing else None
+                inputs = existing.request.get('caller_inputs') if existing else (
+                    preparation.caller_inputs if preparation else None
+                )
+                if isinstance(inputs, dict) and isinstance(inputs.get('filenames'), list):
+                    previous_names = inputs['filenames']
+            except OperationalError:
+                # Render the submitted choices only for retry; never execute
+                # a Create using these unverified choices on this request.
+                blocked_message = unknown_message
+                previous_names = submitted_names
+    if previous_names is not None:
+        # A committed or in-progress replay must not depend on the inbox still
+        # being available; the service verifies the complete original payload.
+        if blocked_message is None and submitted_names != previous_names:
+            blocked_message = (
+                'This Create key was already used with different recordings. '
+                'No new Create was started; use the original selection to retry this key.'
+            )
+        names = submitted_names + [name for name in previous_names if name not in submitted_names]
+        files = [{'name': name, 'size_label': 'submitted or previously selected'} for name in names
+                 if isinstance(name, str)]
+    else:
+        try:
+            files = list_inbox_files()
+        except OSError:
+            if request.method != 'POST':
+                return HttpResponse('The video inbox is unavailable. Check local storage and try again.', status=503)
+            files = [{'name': name, 'size_label': 'submitted; availability not verified'}
+                     for name in submitted_names]
+            blocked_message = 'The video inbox is unavailable. ' + unknown_message
+        else:
+            available_by_name = {item['name']: item for item in files}
+            available_names = set(available_by_name)
+            missing = [name for name in submitted_names if name not in available_names]
+            if request.method == 'POST':
+                # Checkbox order is submission order, including on an error page.
+                files = [
+                    available_by_name.get(name, {'name': name, 'size_label': 'submitted; availability not verified'})
+                    for name in submitted_names
+                ] + [item for name, item in available_by_name.items() if name not in submitted_names]
+            if missing:
+                # Preserve unverified submitted values, but do not execute them.
+                blocked_message = 'Some submitted recordings are unavailable. ' + unknown_message
     form = GuidedCreateForm(
         request.POST if request.method == 'POST' else None, available_files=files,
         initial={'target_seconds': project.target_duration_seconds},
     )
-    if request.method == 'POST' and form.is_valid():
+    if blocked_message:
+        form.add_error(None, blocked_message)
+    if request.method == 'POST' and not blocked_message and form.is_valid():
         try:
             run = automated_run.create_automated_run(
                 project.pk, form.cleaned_data['recordings'],
                 idempotency_key=str(form.cleaned_data['idempotency_key']), create_authorized=True,
                 target_duration_seconds=form.cleaned_data['target_seconds'],
             )
-        except automated_run.AutoRunError as exc:
+        except (automated_run.AutoRunError, QueueConflict) as exc:
             form.add_error(None, str(exc))
         except (IntegrityError, OperationalError, WorkflowStateConflict):
-            form.add_error(None, 'The run could not be queued. Refresh and try again.')
+            form.add_error(None, unknown_message)
         else:
             return redirect('video_guided_run', project_id=project.pk, run_id=run.pk)
+    try:
+        runs = list(project.runs.order_by('-created_at')[:50])
+    except OperationalError:
+        runs = []
+        if request.method == 'POST' and not blocked_message:
+            form.add_error(None, unknown_message)
     _prepare_form(form)
     return render(request, 'video_editor/guided_create.html', {
         'project': project, 'form': form, 'files': files,
-        'runs': project.runs.order_by('-created_at')[:50],
+        'runs': runs,
         'form_error_summary': _form_error_summary(form, 'Create video', 'guided-create'),
         'video_editor_ui': True,
     })
@@ -299,6 +367,88 @@ def guided_tracks(request, project_id, run_id):
     })
 
 
+def _supports_secure_downloads():
+    return (os.name == 'posix' and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
+            and os.stat in os.supports_follow_symlinks
+            and hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY'))
+
+
+def _open_output_descriptor(path, *, strict_parents):
+    """Open through non-symlink directories; never follow a replaced parent."""
+    if not _supports_secure_downloads():
+        if strict_parents:
+            raise Http404
+        # Preserve the pre-existing guided download behavior on unsupported OSes.
+        return os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    descriptor = None
+    try:
+        with ExitStack() as opened:
+            directory = os.open(path.anchor, flags)
+            opened.callback(os.close, directory)
+            links = []
+            for component in path.parts[1:-1]:
+                next_directory = os.open(component, flags, dir_fd=directory)
+                opened.callback(os.close, next_directory)
+                links.append((directory, component, next_directory))
+                directory = next_directory
+            before = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(before.st_mode) or before.st_size <= 0:
+                raise Http404
+            descriptor = os.open(
+                path.name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0)
+                | getattr(os, 'O_CLOEXEC', 0), dir_fd=directory,
+            )
+            if not os.path.samestat(before, os.fstat(descriptor)):
+                raise Http404
+            for parent, component, child in links:
+                current = os.stat(component, dir_fd=parent, follow_symlinks=False)
+                if not stat.S_ISDIR(current.st_mode) or not os.path.samestat(current, os.fstat(child)):
+                    raise Http404
+        return descriptor
+    except BaseException:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise
+
+
+def _verified_render_response(job, path, *, filename, strict_parents):
+    """Hash and stream the same descriptor; in-place writes during streaming remain possible."""
+    source = None
+    try:
+        root = storage_root()
+        if (not isinstance(job.output_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', job.output_sha256)
+                or job.output_relative_path != path.relative_to(root).as_posix()
+                or root not in path.parents or path.resolve() != path or path.is_symlink()):
+            raise Http404
+        descriptor = _open_output_descriptor(path, strict_parents=strict_parents)
+        try:
+            source = os.fdopen(descriptor, 'rb')
+        except BaseException:
+            os.close(descriptor)
+            raise
+        metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size == 0:
+            raise Http404
+        digest = hashlib.sha256()
+        for block in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(block)
+        verified = os.fstat(source.fileno())
+        if (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns) != (
+            verified.st_dev, verified.st_ino, verified.st_size, verified.st_mtime_ns, verified.st_ctime_ns,
+        ) or not hmac.compare_digest(digest.hexdigest(), job.output_sha256):
+            raise Http404
+        source.seek(0)
+        response = FileResponse(source, as_attachment=True, filename=filename, content_type='video/mp4')
+        source = None  # FileResponse owns and closes the verified descriptor.
+        return response
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise Http404 from exc
+    finally:
+        if source is not None:
+            source.close()
+
+
 @require_GET
 def guided_download(request, project_id, run_id):
     job = VideoJob.objects.filter(
@@ -308,37 +458,25 @@ def guided_download(request, project_id, run_id):
     ).order_by('-pk').first()
     if job is None:
         raise Http404
-    if not isinstance(job.output_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', job.output_sha256):
-        raise Http404
     try:
-        root = storage_root()
         path = run_output_path(project_id, run_id, job.pk)
-        if (job.output_relative_path != path.relative_to(root).as_posix()
-                or path.resolve() != path or path.is_symlink()):
-            raise Http404
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-        source = os.fdopen(fd, 'rb')
-        try:
-            metadata = os.fstat(source.fileno())
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size == 0:
-                raise Http404
-            digest = hashlib.sha256()
-            for block in iter(lambda: source.read(1024 * 1024), b''):
-                digest.update(block)
-            verified = os.fstat(source.fileno())
-            if (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns) != (
-                verified.st_dev, verified.st_ino, verified.st_size, verified.st_mtime_ns, verified.st_ctime_ns,
-            ):
-                raise Http404
-            if not hmac.compare_digest(digest.hexdigest(), job.output_sha256):
-                raise Http404
-            source.seek(0)
-        except (OSError, Http404):
-            source.close()
-            raise
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise Http404 from exc
+    return _verified_render_response(job, path, filename='video-run.mp4', strict_parents=False)
+
+
+def _standalone_render_download(project_id, job_id):
+    if not isinstance(job_id, int) or not 0 < job_id <= 9223372036854775807:
         raise Http404
-    return FileResponse(source, as_attachment=True, filename='video-run.mp4', content_type='video/mp4')
+    job = get_object_or_404(
+        VideoJob, pk=job_id, project_id=project_id, phase__isnull=True,
+        job_type=VideoJob.RENDER, status=VideoJob.COMPLETED,
+    )
+    try:
+        path = storage_root() / 'projects' / str(project_id) / 'renders' / f'highlights-{job.pk}.mp4'
+        return _verified_render_response(job, path, filename=f'highlights-{job.pk}.mp4', strict_parents=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise Http404 from exc
 
 
 def project_create(request):
@@ -518,7 +656,10 @@ def project_detail(request, project_id, *, bound_forms=None, error_form=None, er
     for job in recent_jobs:
         # Older manual jobs may contain raw tool/provider exceptions. Preserve
         # their stored history, but never render it on this public page.
-        job.display_error_message = job.error_message if job.phase_id else LEGACY_JOB_FAILURE_MESSAGE
+        job.display_error_message = (
+            GRAPHICS_DISABLED_MESSAGE if job.error_message == GRAPHICS_DISABLED_MESSAGE
+            else job.error_message if job.phase_id else LEGACY_JOB_FAILURE_MESSAGE
+        )
     return render(request, 'video_editor/project_detail.html', {
         'project': project,
         'video_editor_ui': True,
@@ -577,10 +718,11 @@ def generate_ollama_draft(request, project_id):
     else:
         asset = form.cleaned_data['gameplay_asset']
         try:
+            require_graphics_options_enabled(form.graphics_options())
             _, _, warnings, _ = build_draft_chunks(
                 project, asset, include_vision=form.cleaned_data['include_vision'],
             )
-        except EditPlanValidationError as exc:
+        except (EditPlanValidationError, ExternalGraphicsDisabled) as exc:
             form.add_error(None, str(exc))
             return _invalid_form_response(
                 request, project, bound_forms={'draft': form},
@@ -599,6 +741,15 @@ def generate_ollama_draft(request, project_id):
                 )
             except QueueConflict as exc:
                 messages.warning(request, str(exc))
+            except ExternalGraphicsDisabled:
+                messages.error(request, GRAPHICS_DISABLED_MESSAGE)
+            except EditPlanValidationError as exc:
+                form.add_error(None, str(exc))
+                return _invalid_form_response(
+                    request, project, bound_forms={'draft': form},
+                    error_form=form, error_label='Ollama draft request',
+                    error_form_id='draft-form',
+                )
             else:
                 for warning in warnings:
                     messages.warning(request, warning)

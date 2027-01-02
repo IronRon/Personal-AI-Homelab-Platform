@@ -11,28 +11,32 @@ import math
 import os
 import re
 import shutil
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from django.conf import settings
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connection, transaction
 from django.db.models import F
 from django.utils import timezone
 
 from apps.assistant.services.ollama import OllamaService
-from apps.video_editor.models import MediaAsset, VideoJob, VideoProject, VideoRun, VideoRunPhase
-from . import jobs
+from apps.video_editor.models import (
+    MediaAsset, VideoCreatePreparation, VideoJob, VideoProject, VideoRun, VideoRunPhase,
+)
+from . import create_preparation, jobs
 from .audio_analysis import analyze_recording
 from .drafting import (
     CHUNK_SECONDS, MAX_CONTEXT_BYTES, MAX_DRAFT_CHUNKS, MAX_EVIDENCE_ITEMS,
     MAX_RESPONSE_BYTES, MAX_SOURCE_DURATION_SECONDS, MAX_SUGGESTIONS,
-    MAX_VISION_FRAME_BYTES, SYSTEM_PROMPT, validate_model_capabilities,
+    MAX_VISION_FRAME_BYTES, SYSTEM_PROMPT, DraftAutoApprovalError, _auto_fence, _auto_snapshot,
+    validate_model_capabilities,
 )
 from .frames import extract_source_frame
 from .media import SUPPORTED_VIDEO_EXTENSIONS, inbox_path, probe_media, resolve_asset_path, storage_root
 from .pairing import decide_facecam_pair, decide_gameplay_chronology, suggest_filename_role
-from .process_runner import ProcessCancelled, check_cancelled
+from .process_runner import ProcessCancelled, ProcessShutdownUnconfirmed, check_cancelled
 from .run_render import (
     RunClip, RunRenderSnapshot, RunSource, render_video_run, run_output_path,
 )
@@ -51,6 +55,22 @@ MILLISECOND = Decimal('.001')
 
 class AutoRunError(ValueError):
     """Only application-authored, safe messages may use this exception."""
+
+
+class CreateRecoveryRequired(AutoRunError, jobs.QueueConflict):
+    """This key must not be retried automatically or reassigned."""
+
+
+class CreateOutcomeUnknown(jobs.QueueConflict):
+    """No conclusion about the original request's outcome is justified."""
+
+
+class CreatePreparationInProgress(jobs.QueueConflict):
+    """The owning preparation request is still active in this process."""
+
+
+class IdempotencyConflict(AutoRunError, jobs.QueueConflict):
+    """The project/key identifies a different operation or payload."""
 
 
 class ModelValidationError(AutoRunError):
@@ -94,7 +114,7 @@ def _outside_transaction():
     # Django TestCase wraps fixtures; production request/project transactions
     # must never encompass recording or artifact validation.
     _require(not any(not getattr(block, '_from_testcase', False) for block in connection.atomic_blocks),
-             'Media validation must execute in the worker outside a transaction.')
+             'Media preparation and validation must execute outside a database transaction.')
 
 
 def _number(value, lower, upper):
@@ -138,42 +158,266 @@ def create_automated_run(project_id, filenames, *, idempotency_key, create_autho
              'A bounded Create idempotency key is required.')
     _require(isinstance(filenames, (list, tuple)) and 1 <= len(filenames) <= MAX_SOURCES,
              'Select between one and 48 recordings.')
-    _require(all(isinstance(name, str) and 1 <= len(name) <= 255 and
-                 not any(c in name for c in ('/', '\\', '\0')) for name in filenames),
+    _require(all(isinstance(name, str) and 1 <= len(name) <= 255 and name not in ('.', '..')
+                 and not PureWindowsPath(name).drive
+                 and not any(c in name for c in ('/', '\\', '\0')) for name in filenames),
              'Select inbox filenames, not paths.')
     _require(len(set(filenames)) == len(filenames), 'A recording was selected more than once.')
+    _require(target_duration_seconds is None or (
+        type(target_duration_seconds) is int and 1 <= target_duration_seconds <= MAX_SOURCE_DURATION_SECONDS
+    ), 'Target duration must be between one second and four hours.')
     roles = {} if roles is None else roles
     _require(isinstance(roles, dict) and set(roles) <= set(filenames) and all(
         role in (MediaAsset.GAMEPLAY, MediaAsset.FACECAM, MediaAsset.OTHER) for role in roles.values()
     ), 'Invalid recording roles.')
     levels = validate_audio_levels(audio_levels)
-    with transaction.atomic():
-        lock_project(project_id)
-        project = VideoProject.objects.get(pk=project_id)
-        target = project.target_duration_seconds if target_duration_seconds is None else target_duration_seconds
-        _require(type(target) is int and 1 <= target <= MAX_SOURCE_DURATION_SECONDS,
-                 'Target duration must be between one second and four hours.')
-        request = {'filenames': list(filenames), 'roles': roles, 'target_seconds': target,
-                   'model': settings.OLLAMA_MODEL, 'audio_levels': levels}
-        _require(isinstance(request['model'], str) and 1 <= len(request['model']) <= 255,
-                 'Configure a valid local Ollama model.')
-        existing = VideoRun.objects.filter(project_id=project_id, idempotency_key=idempotency_key).first()
-        if existing:
-            # Decisions do not alter the original Create request.
-            previous_request = dict(existing.request)
-            previous_request.setdefault('audio_levels', validate_audio_levels(existing.audio_levels))
-            _require(previous_request == request and existing.auto_authorized,
-                     'This Create key was already used with different inputs.')
+    caller_inputs = {'filenames': list(filenames), 'roles': roles,
+                     'target_seconds': target_duration_seconds, 'audio_levels': levels}
+    _outside_transaction()
+    existing = _existing_create(project_id, idempotency_key, caller_inputs)
+    if existing is not None:
+        return existing
+    if not VideoProject.objects.filter(pk=project_id).exists():
+        raise VideoProject.DoesNotExist
+    if connection.vendor != 'sqlite':
+        raise AutoRunError('Guided Create preparation requires the supported SQLite write fence.')
+    claimed = False
+    try:
+        fallbacks = {}
+        for name in filenames:
+            candidates = list(MediaAsset.objects.filter(
+                project_id=project_id, original_filename=name,
+            )[:2])
+            if len(candidates) == 1:
+                asset = candidates[0]
+                try:
+                    fallbacks[name] = (resolve_asset_path(asset), asset.sha256)
+                except RuntimeError:
+                    # The inbox may still provide an independently selected source.
+                    pass
+        observations = create_preparation.capture_sources(filenames, fallbacks)
+        with create_preparation.claim_lock(project_id, idempotency_key) as (lock_path, descriptor, identity), \
+             ExitStack() as active:
+            with transaction.atomic():
+                _auto_fence(project_id)
+                existing = _existing_create(project_id, idempotency_key, caller_inputs)
+                if existing is not None:
+                    return existing
+                project = VideoProject.objects.get(pk=project_id)
+                target = project.target_duration_seconds if target_duration_seconds is None else target_duration_seconds
+                _require(type(target) is int and 1 <= target <= MAX_SOURCE_DURATION_SECONDS,
+                         'Target duration must be between one second and four hours.')
+                request = {'filenames': list(filenames), 'roles': roles, 'target_seconds': target,
+                           'model': settings.OLLAMA_MODEL, 'audio_levels': levels,
+                           'caller_inputs': caller_inputs}
+                _require(isinstance(request['model'], str) and 1 <= len(request['model']) <= 255,
+                         'Configure a valid local Ollama model.')
+                preparation = VideoCreatePreparation.objects.create(
+                    project=project, idempotency_key=idempotency_key, caller_inputs=caller_inputs,
+                    request=request, lock_device=str(identity.st_dev), lock_inode=str(identity.st_ino),
+                    baseline_sha256=_guided_snapshot(project_id),
+                )
+            claimed = True
+            active.enter_context(create_preparation.track_active(preparation.pk, identity))
+            may_have_enqueued = False
+            try:
+                sources = create_preparation.prepare_sources(project_id, preparation.pk, filenames, observations)
+                create_preparation.verify_prepared(project_id, preparation.pk, filenames, observations, sources)
+                create_preparation.verify_lock(lock_path, descriptor, identity)
+                with transaction.atomic():
+                    _auto_fence(project_id)
+                    current = VideoCreatePreparation.objects.select_for_update().get(pk=preparation.pk)
+                    _require(current.status == VideoCreatePreparation.PREPARING and
+                             current.lock_device == str(identity.st_dev) and
+                             current.lock_inode == str(identity.st_ino) and
+                             current.run_id is None and current.request == request and
+                             current.caller_inputs == caller_inputs,
+                             'Preparation ownership changed; operator inspection is required.')
+                    _require(_guided_snapshot(project_id) == current.baseline_sha256,
+                             'The project changed during preparation; no run was queued. '
+                             'This key requires operator inspection.')
+                    _require(settings.OLLAMA_MODEL == request['model'],
+                             'The model configuration changed during preparation; no run was queued.')
+                    _require(not VideoRun.objects.filter(
+                        project_id=project_id, idempotency_key=idempotency_key,
+                    ).exists(), 'This Create key was used while preparation was running.')
+                    request = {**request, 'preparation_id': str(preparation.pk), 'prepared_sources': sources}
+                    lock_project(project_id)
+                    may_have_enqueued = True
+                    run = VideoRun.objects.create(
+                        project_id=project_id, idempotency_key=idempotency_key, request=request,
+                        auto_authorized=True, audio_levels=levels,
+                    )
+                    for position, name in enumerate(PHASES):
+                        VideoRunPhase.objects.create(run=run, name=name, position=position)
+                    current.manifest = {'version': 1, 'request': request}
+                    current.run = run
+                    current.status = VideoCreatePreparation.COMMITTED
+                    current.save(update_fields=['manifest', 'run', 'status'])
+                    jobs.diagnostic_event('run.queued', project_id=project_id, run_id=run.pk)
+                    _queue(run, run.phases.get(name='import'))
+                    return run
+            except BaseException as exc:
+                # Never remove attempt-owned files or automatically retry an uncertain claim.
+                with transaction.atomic():
+                    _auto_fence(project_id)
+                    key_in_use = VideoRun.objects.filter(
+                        project_id=project_id, idempotency_key=idempotency_key,
+                    ).exists()
+                    updated = VideoCreatePreparation.objects.filter(
+                        pk=preparation.pk, status=VideoCreatePreparation.PREPARING, run__isnull=True,
+                        lock_device=str(identity.st_dev), lock_inode=str(identity.st_ino),
+                    ).update(status=(VideoCreatePreparation.NEEDS_ATTENTION
+                                     if may_have_enqueued or key_in_use else VideoCreatePreparation.FAILED))
+                if (updated and not may_have_enqueued and not key_in_use
+                        and isinstance(exc, (AutoRunError, DraftAutoApprovalError,
+                                             create_preparation.PreparationError, OSError))):
+                    raise CreateRecoveryRequired(
+                        'recovery_required: preparation failed before enqueue; operator inspection is required.'
+                    ) from exc
+                if (updated and (may_have_enqueued or key_in_use)
+                        and isinstance(exc, (AutoRunError, DraftAutoApprovalError,
+                                             create_preparation.PreparationError, OSError))):
+                    raise CreateOutcomeUnknown(
+                        'This Create outcome is unknown. Operator inspection is required; do not start a new key.'
+                    ) from exc
+                raise
+    except create_preparation.PreparationBusy as exc:
+        existing = _existing_create(project_id, idempotency_key, caller_inputs)
+        if existing is not None:
             return existing
-        run = VideoRun.objects.create(
-            project=project, idempotency_key=idempotency_key, request=request,
-            auto_authorized=True, audio_levels=levels,
+        raise CreateOutcomeUnknown('The Create outcome is unknown; operator inspection may be required.') from exc
+    except (create_preparation.PreparationError, OSError) as exc:
+        if not claimed:
+            existing = _existing_create(project_id, idempotency_key, caller_inputs)
+            if existing is not None:
+                return existing
+        raise AutoRunError(
+            'Source preparation failed; this key may require operator inspection. No files were overwritten.'
+        ) from exc
+    except DraftAutoApprovalError as exc:
+        raise AutoRunError('Project evidence exceeds the safe Create snapshot limit.') from exc
+
+
+def _existing_create(project_id, key, caller_inputs):
+    def matched(existing):
+        if isinstance(existing.request, dict) and existing.request.get('kind') == 'track_revision':
+            raise IdempotencyConflict('This key is already reserved for a track revision.')
+        previous = existing.request.get('caller_inputs') if isinstance(existing.request, dict) else None
+        _require(isinstance(previous, dict),
+                 'This legacy Create key has ambiguous input origins; inspect its existing run.')
+        if (json.dumps(previous, sort_keys=True) != json.dumps(caller_inputs, sort_keys=True)
+                or not existing.auto_authorized):
+            raise IdempotencyConflict('This Create key was already used with different inputs.')
+        return existing
+
+    existing = VideoRun.objects.filter(project_id=project_id, idempotency_key=key).first()
+    if existing:
+        return matched(existing)
+    preparation = VideoCreatePreparation.objects.filter(project_id=project_id, idempotency_key=key).first()
+    if preparation:
+        if json.dumps(preparation.caller_inputs, sort_keys=True) != json.dumps(caller_inputs, sort_keys=True):
+            raise IdempotencyConflict('This Create key was already used with different inputs.')
+        if preparation.status == VideoCreatePreparation.PREPARING:
+            if create_preparation.is_locally_active(preparation):
+                raise CreatePreparationInProgress('This Create is in progress; retry the same key shortly.')
+            raise CreateOutcomeUnknown(
+                'This Create outcome is unknown. Operator inspection may be required; do not start a new key.'
+            )
+        if preparation.status == VideoCreatePreparation.FAILED:
+            raise CreateRecoveryRequired(
+                'recovery_required: this Create cannot be retried automatically. '
+                'An operator must inspect its reservation and retained files.'
+            )
+        if preparation.status == VideoCreatePreparation.COMMITTED:
+            # A commit may have landed between the first run lookup and the
+            # reservation lookup. Never misclassify that successful replay.
+            existing = VideoRun.objects.filter(project_id=project_id, idempotency_key=key).first()
+            if existing is not None and preparation.run_id == existing.pk:
+                return matched(existing)
+        raise CreateOutcomeUnknown(
+            'This Create outcome is unknown. Operator inspection is required; do not start a new key.'
         )
-        for position, name in enumerate(PHASES):
-            VideoRunPhase.objects.create(run=run, name=name, position=position)
-        jobs.diagnostic_event('run.queued', project_id=project_id, run_id=run.pk)
-        _queue(run, run.phases.get(name='import'))
-        return run
+    return None
+
+
+def _guided_snapshot(project_id, exclude_asset_ids=()):
+    return _auto_snapshot(project_id, exclude_asset_ids=exclude_asset_ids,
+                          ignore_project_revision=True).hex()
+
+
+def _imported_asset_hash(asset):
+    row = MediaAsset.objects.filter(pk=asset.pk, project_id=asset.project_id).values().get()
+    encoded = json.dumps(row, cls=DjangoJSONEncoder, sort_keys=True,
+                         separators=(',', ':'), allow_nan=False).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _guided_preparation(run):
+    if run.request.get('kind') == 'track_revision':
+        source = VideoRun.objects.get(pk=run.request['source_run_id'], project_id=run.project_id)
+        return _guided_preparation(source)
+    preparation = VideoCreatePreparation.objects.filter(
+        project_id=run.project_id, run_id=run.pk, status=VideoCreatePreparation.COMMITTED,
+    ).first()
+    _require(preparation is not None and isinstance(preparation.manifest, dict)
+             and set(preparation.manifest) == {'version', 'request'}
+             and type(preparation.manifest['version']) is int and preparation.manifest['version'] == 1
+             and preparation.manifest['request'] == run.request
+             and run.auto_authorized and str(preparation.pk) == run.request.get('preparation_id')
+             and run.audio_levels == run.request.get('audio_levels'),
+             'This run has no valid enqueue-time consent manifest; create a new run.')
+    sources = run.request.get('prepared_sources')
+    names = run.request.get('filenames')
+    _require(isinstance(names, list) and isinstance(sources, list) and
+             1 <= len(sources) == len(names) <= MAX_SOURCES
+             and all(isinstance(name, str) and 1 <= len(name) <= 255 and name not in ('.', '..')
+                     and not PureWindowsPath(name).drive
+                     and not any(char in name for char in ('/', '\\', '\0')) for name in names)
+             and len(set(names)) == len(names),
+             'The prepared source manifest is invalid.')
+    for index, (name, entry) in enumerate(zip(names, sources)):
+        _require(isinstance(entry, dict) and set(entry) == {'filename', 'stage', 'size', 'sha256'}
+                 and entry['filename'] == name and isinstance(name, str)
+                 and entry['stage'] == f'{index:02d}{Path(name).suffix.lower()}'
+                 and Path(name).suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS
+                 and type(entry['size']) is int and entry['size'] > 0
+                 and isinstance(entry['sha256'], str) and
+                 re.fullmatch('[0-9a-f]{64}', entry['sha256']),
+                 'The prepared source manifest is invalid.')
+    ids = preparation.imported_asset_ids
+    hashes = preparation.imported_asset_hashes
+    _require(isinstance(ids, list) and len(ids) <= len(sources)
+             and all(type(value) is int and value > 0 for value in ids)
+             and len(ids) == len(set(ids)), 'The imported source ownership record is invalid.')
+    _require(isinstance(hashes, dict) and set(hashes) == {str(value) for value in ids}
+             and all(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+                     for value in hashes.values()), 'The imported source metadata record is invalid.')
+    owned = list(MediaAsset.objects.filter(project_id=run.project_id, pk__in=ids))
+    _require(len(owned) == len(ids) and all(any(
+        asset.original_filename == item['filename'] and asset.sha256 == item['sha256']
+        for item in sources
+    ) and _imported_asset_hash(asset) == hashes[str(asset.pk)] for asset in owned),
+             'An imported source no longer matches this preparation.')
+    _require(_guided_snapshot(run.project_id, ids) == preparation.baseline_sha256,
+             'Project evidence or edits changed after Create; no result was applied.')
+    return preparation
+
+
+def _validate_prepared_sources(run, cancel_check=None):
+    _outside_transaction()
+    with transaction.atomic():
+        _auto_fence(run.project_id)
+        preparation = _guided_preparation(run)
+    for entry in preparation.manifest['request']['prepared_sources']:
+        check_cancelled(cancel_check)
+        try:
+            path = create_preparation.prepared_path(preparation.project_id, preparation.pk, entry)
+            _require(path.stat().st_size == entry['size'] and _content_sha256(path, cancel_check) == entry['sha256'],
+                     'A prepared source changed or is unavailable; create a new run.')
+        except (create_preparation.PreparationError, OSError) as exc:
+            raise AutoRunError('A prepared source changed or is unavailable; create a new run.') from exc
+    return preparation
 
 
 def _queue(run, phase, *, retry_validation=False):
@@ -554,7 +798,12 @@ def create_track_revision(project_id, source_run_id, expected_revision, *, idemp
     _require(isinstance(idempotency_key, str) and 1 <= len(idempotency_key) <= 128,
              'A bounded revision idempotency key is required.')
     with transaction.atomic():
-        lock_project(project_id)
+        # Acquire the same write fence as other project mutations without
+        # changing the visible workflow revision for an idempotent replay.
+        if not VideoProject.objects.filter(pk=project_id).update(workflow_revision=F('workflow_revision')):
+            raise VideoProject.DoesNotExist
+        if VideoCreatePreparation.objects.filter(project_id=project_id, idempotency_key=idempotency_key).exists():
+            raise IdempotencyConflict('This key is already reserved for Guided Create.')
         source = VideoRun.objects.select_for_update().get(pk=source_run_id, project_id=project_id)
         _require(source.revision == expected_revision, 'The source run changed; refresh its track controls.')
         _validate_completed_source_metadata(source)
@@ -569,14 +818,15 @@ def create_track_revision(project_id, source_run_id, expected_revision, *, idemp
         _json(request, 65536)
         existing = VideoRun.objects.filter(project_id=project_id, idempotency_key=idempotency_key).first()
         if existing:
-            _require(existing.auto_authorized and existing.request == request,
-                     'This revision key was already used with different settings.')
+            if not existing.auto_authorized or existing.request != request:
+                raise IdempotencyConflict('This revision key was already used with different settings.')
             return existing
         # Source completion is immutable; still perform an explicit revision CAS
         # check immediately before creating a descendant, without stale-saving it.
         _require(VideoRun.objects.filter(
             pk=source.pk, project_id=project_id, status=VideoRun.COMPLETED, revision=expected_revision,
         ).exists(), 'The source run changed during track validation.')
+        lock_project(project_id)
         run = VideoRun.objects.create(
             project_id=project_id, idempotency_key=idempotency_key, request=request,
             auto_authorized=True, input_snapshot=source.input_snapshot,
@@ -713,6 +963,9 @@ def recover_interrupted_job(project_id, job_id, *, now=None):
         ).exclude(worker_token='').first()
         if job is None or not job.phase_id:
             return False
+        if job.error_message == jobs.SHUTDOWN_UNCONFIRMED_MESSAGE:
+            jobs.diagnostic_event('run.recovery_blocked', **jobs._job_ids(job), fields={'outcome': 'blocked'})
+            return False  # Execution-lock release does not prove child shutdown.
         phase = VideoRunPhase.objects.get(pk=job.phase_id)
         run = VideoRun.objects.get(pk=phase.run_id, project_id=project_id)
         if (not run.auto_authorized or run.status not in (VideoRun.QUEUED, VideoRun.RUNNING)
@@ -736,6 +989,9 @@ def recover_interrupted_job(project_id, job_id, *, now=None):
                 status=job.status, worker_token=job.worker_token, phase_id=phase.pk,
             ).first()
             if current_job is None:
+                return False
+            if current_job.error_message == jobs.SHUTDOWN_UNCONFIRMED_MESSAGE:
+                jobs.diagnostic_event('run.recovery_blocked', **jobs._job_ids(current_job), fields={'outcome': 'blocked'})
                 return False
             if not VideoRun.objects.filter(
                 pk=run.pk, revision=run.revision, status=run.status,
@@ -827,12 +1083,15 @@ def _captured(asset):
 
 def _import_or_reuse(run, filename, role, check, job):
     """Reuse only unambiguous, content-verified project media, without mutation."""
+    preparation = VideoCreatePreparation.objects.get(run=run, status=VideoCreatePreparation.COMMITTED)
+    entry = next(item for item in run.request['prepared_sources'] if item['filename'] == filename)
+    selected = create_preparation.prepared_path(run.project_id, preparation.pk, entry)
     existing = list(MediaAsset.objects.filter(
         project_id=run.project_id, original_filename=filename,
     )[:2])
     _require(len(existing) < 2, 'Multiple managed recordings have this filename; resolve the ambiguity before Create.')
     if not existing:
-        return _import_claimed(run, job, filename, role, check), True
+        return _import_claimed(run, job, filename, role, check, selected, entry), True
     asset = existing[0]
     _require(asset.role == role, 'An already-imported recording has a different role. Confirm its existing role; this run will not modify it.')
     try:
@@ -842,16 +1101,13 @@ def _import_or_reuse(run, filename, role, check, job):
     _require(re.fullmatch('[0-9a-f]{64}', asset.sha256) is not None and
              _content_sha256(managed_path, check) == asset.sha256,
              'The managed recording differs from its recorded hash. No source was overwritten or recopied.')
-    inbox = inbox_path()
-    selected = (inbox / filename).resolve()
-    _require(selected.parent == inbox, 'The selected inbox recording is outside the inbox.')
-    if selected.exists():
-        _require(selected.is_file() and _content_sha256(selected, check) == asset.sha256,
-                 'This inbox filename now contains different footage. Use a distinct filename; the existing managed source and exports were preserved.')
+    _require(asset.sha256 == entry['sha256'] and selected.stat().st_size == entry['size']
+             and _content_sha256(selected, check) == asset.sha256,
+             'The prepared recording differs from the managed source; neither was overwritten.')
     return asset, False
 
 
-def _import_claimed(run, job, filename, role, check):
+def _import_claimed(run, job, filename, role, check, selected, entry):
     """Crash-safe copy/link receipt; unknown files are never adopted or removed.
 
     The exclusive staged inode remains linked in import-claims. If publication
@@ -859,10 +1115,10 @@ def _import_claimed(run, job, filename, role, check):
     A matching filename or content hash alone is insufficient ownership proof.
     """
     _outside_transaction()
-    root, inbox = storage_root(), inbox_path()
-    selected = (inbox / filename).resolve()
-    _require(selected.parent == inbox and selected.is_file() and
-             selected.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS, 'The selected inbox recording is unavailable.')
+    root = storage_root()
+    _require(selected.is_file() and not selected.is_symlink() and
+             selected.stat().st_size == entry['size'] and
+             _content_sha256(selected, check) == entry['sha256'], 'The prepared recording changed.')
     project_dir = root / 'projects' / str(run.project_id)
     claims, source_dir = project_dir / 'import-claims', project_dir / 'source'
     _require(claims.resolve() == claims and source_dir.resolve() == source_dir,
@@ -920,6 +1176,7 @@ def _import_claimed(run, job, filename, role, check):
     } and type(value['version']) is int and value['version'] == 1 and value['filename'] == filename and
              type(value['job_id']) is int and 0 < value['job_id'] <= 2**63 - 1
              and isinstance(value['run_id'], str) and re.fullmatch('[a-f0-9-]{36}', value['run_id'])
+             and value['run_id'] == str(run.pk)
              and type(value['size']) is int and value['size'] > 0
              and isinstance(value['sha256'], str) and re.fullmatch('[0-9a-f]{64}', value['sha256']) and
              value['staging'] == f'{key}-{value["job_id"]}.source',
@@ -941,11 +1198,23 @@ def _import_claimed(run, job, filename, role, check):
              'The managed destination is not the attempt-owned inode; it was not adopted or overwritten.')
     metadata = probe_media(destination)
     check_cancelled(check)
-    return MediaAsset.objects.create(
-        project_id=run.project_id, role=role, original_filename=filename,
-        relative_path=destination.relative_to(root).as_posix(), sha256=value['sha256'],
-        file_size_bytes=value['size'], **metadata,
-    )
+    relative_path = destination.relative_to(root).as_posix()
+    with transaction.atomic():
+        _auto_fence(run.project_id)
+        preparation = _guided_preparation(run)
+        _require(value['sha256'] == entry['sha256'] and value['size'] == entry['size'],
+                 'The import does not match the authorized source.')
+        asset = MediaAsset.objects.create(
+            project_id=run.project_id, role=role, original_filename=filename,
+            relative_path=relative_path, sha256=value['sha256'],
+            file_size_bytes=value['size'], **metadata,
+        )
+        preparation.imported_asset_ids = [*preparation.imported_asset_ids, asset.pk]
+        preparation.imported_asset_hashes = {
+            **preparation.imported_asset_hashes, str(asset.pk): _imported_asset_hash(asset),
+        }
+        preparation.save(update_fields=['imported_asset_ids', 'imported_asset_hashes'])
+        return asset
 
 
 def _sync_directory(path):
@@ -986,6 +1255,15 @@ def _validate_inputs(run, cancel_check=None):
         _require(_captured(asset) == captured and _content_sha256(resolve_asset_path(asset), cancel_check) == captured['sha256'],
                  'A captured recording changed or is unavailable; create a new run.')
     return True
+
+
+def _validate_guided_inputs(run, cancel_check=None):
+    preparation = _validate_prepared_sources(run, cancel_check)
+    _validate_inputs(run, cancel_check)
+    for asset, captured in zip(_assets(run), run.input_snapshot):
+        _require(any(asset.original_filename == item['filename'] and captured['sha256'] == item['sha256']
+                     for item in preparation.manifest['request']['prepared_sources']),
+                 'A captured recording does not match the authorized source.')
 
 
 def coverage_plan(assets):
@@ -1412,7 +1690,7 @@ def _schema():
 def run_snapshot_adapter(run, *, cancel_check=None):
     """Public renderer adapter; rejects unvalidated, cross-project or stale plans."""
     _require(run.auto_authorized, 'This run has no explicit automatic-render authorization.')
-    _validate_inputs(run, cancel_check)
+    _validate_guided_inputs(run, cancel_check)
     _checkpoint(run, _plan_phase(run), cancel_check)
     validate_run_plan(run, run.clip_snapshot)
     pairs = {p['gameplay_asset_id']: p for p in run.pairing_snapshot['pairs']}
@@ -1484,6 +1762,7 @@ def automated_run_job(job_id):
              'Automated phases require a running job in the run project.')
     check = lambda: jobs.cancellation_requested(job.pk)
     committed = False
+    shutdown_unconfirmed = False
     copied = []
     try:
         check_cancelled(check)
@@ -1499,6 +1778,7 @@ def automated_run_job(job_id):
             _require(jobs.transition_phase(run.project_id, phase.pk, phase.revision, VideoRunPhase.RUNNING),
                      'The phase was already claimed.')
             phase.refresh_from_db()
+        _validate_prepared_sources(run, check)
         checkpoint, warnings, updates = None, [], {}
         if job.requires_retry_validation and phase.name == 'import':
             _requeue_validated_retry(run, phase, job)
@@ -1537,7 +1817,7 @@ def automated_run_job(job_id):
             _complete(run, phase, job, checkpoint, updates, warnings)
             committed = True
             return
-        _validate_inputs(run, check)
+        _validate_guided_inputs(run, check)
         for prior in run.phases.filter(position__lt=phase.position):
             _checkpoint(run, prior.name, check)
         if job.requires_retry_validation:
@@ -1587,7 +1867,8 @@ def automated_run_job(job_id):
         elif phase.name == 'render':
             result = render_video_run(
                 run, job, snapshot_adapter=lambda value: run_snapshot_adapter(value, cancel_check=check),
-                attempt=job.pk,
+                attempt=job.pk, validate_consent_locked=_guided_preparation,
+                validate_consent_unlocked=lambda: _validate_guided_inputs(run, check),
             )
             checkpoint = {
                 'job_id': job.pk, 'output': result.output_relative_path,
@@ -1599,6 +1880,9 @@ def automated_run_job(job_id):
         check_cancelled(check)
         _complete(run, phase, job, checkpoint, updates, warnings)
         committed = True
+    except (ProcessShutdownUnconfirmed, jobs.JobCancellationUnconfirmed):
+        shutdown_unconfirmed = True
+        raise  # Never turn uncertainty into cancellation or a retryable failure.
     except (ProcessCancelled, jobs.JobCancellationAcknowledged):
         _cleanup_attempt(run, job, copied)
         with transaction.atomic():
@@ -1617,6 +1901,12 @@ def automated_run_job(job_id):
             # A request accepted first must not leave a failed phase with an
             # unacknowledged running job.
             current_job = VideoJob.objects.select_for_update().get(pk=job.pk)
+            if current_job.worker_token != job.worker_token:
+                shutdown_unconfirmed = True  # No cleanup belonging to a different lease.
+                return
+            if current_job.error_message == jobs.SHUTDOWN_UNCONFIRMED_MESSAGE:
+                shutdown_unconfirmed = True
+                raise jobs.JobCancellationUnconfirmed(jobs.SHUTDOWN_UNCONFIRMED_MESSAGE) from exc
             # Cancellation wins over errors; acknowledgement follows cleanup below.
             if current_job.status == VideoJob.RUNNING and current_job.cancel_requested_at is not None:
                 _cleanup_attempt(run, job, copied)
@@ -1649,7 +1939,7 @@ def automated_run_job(job_id):
         if check():
             raise jobs.JobCancellationAcknowledged()
     finally:
-        if not committed:
+        if not committed and not shutdown_unconfirmed:
             _cleanup_attempt(run, job, copied)
 
 
@@ -1668,6 +1958,7 @@ def _requeue_validated_retry(run, phase, job):
         _require(VideoRun.objects.filter(
             pk=run.pk, revision=run.revision, status=VideoRun.RUNNING,
         ).exists(), 'The run changed during retry validation.')
+        _guided_preparation(run)
         if run.input_snapshot:
             _validate_inputs_metadata(run)
         _finish_job(job, 'Retry validation completed; phase queued.')
@@ -1684,6 +1975,7 @@ def _complete(run, phase, job, checkpoint, updates, warnings, *, owner_job=None)
     for field, value in updates.items():
         setattr(run, field, value)
     owner = owner_job or job
+    _validate_guided_inputs(run, lambda: jobs.cancellation_requested(owner.pk))
     validated = jobs._validated_checkpoint(
         checkpoint, _validator(run, phase.name, lambda: jobs.cancellation_requested(owner.pk)),
     )
@@ -1693,6 +1985,7 @@ def _complete(run, phase, job, checkpoint, updates, warnings, *, owner_job=None)
         current = VideoRun.objects.select_for_update().get(pk=run.pk)
         _require(current.status == VideoRun.RUNNING and current.revision == run.revision,
                  'The run changed while this phase was executing.')
+        _guided_preparation(current)
         _require(list(run.phases.filter(position__lt=phase.position).values_list('pk', 'revision', 'status')) == prior_versions,
                  'An earlier phase changed during validation.')
         _validate_inputs_metadata(run)

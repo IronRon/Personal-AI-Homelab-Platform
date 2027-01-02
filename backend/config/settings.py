@@ -46,6 +46,7 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'rest_framework',
     'apps.core',
     'apps.food',
     'apps.assistant',
@@ -53,17 +54,44 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    'apps.core.api.middleware.APIErrorMiddleware',
     'apps.core.diagnostic_middleware.DiagnosticMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'apps.core.session_backend.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'apps.core.owner_auth.OwnerRequiredMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
 SESSION_ENGINE = 'apps.core.session_backend'
+
+# Explicit, nonsecret identity. Missing/unknown/inactive owners fail closed.
+HOMELAB_OWNER_USERNAME = os.environ.get('HOMELAB_OWNER_USERNAME', '')
+LOGIN_URL = '/auth/login/'
+LOGIN_REDIRECT_URL = '/'
+CSRF_FAILURE_VIEW = 'apps.core.owner_auth.csrf_failure'
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+CSRF_COOKIE_SAMESITE = 'Lax'
+# Enable for HTTPS deployments; localhost HTTP development remains supported.
+SESSION_COOKIE_SECURE = os.environ.get('DJANGO_COOKIE_SECURE', 'false').lower() == 'true'
+CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
+
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': (
+        'rest_framework.authentication.SessionAuthentication',
+    ),
+    'DEFAULT_PERMISSION_CLASSES': (
+        'apps.core.api.permissions.IsOwner',
+    ),
+    'DEFAULT_RENDERER_CLASSES': (
+        'rest_framework.renderers.JSONRenderer',
+    ),
+    'EXCEPTION_HANDLER': 'apps.core.api.exceptions.api_exception_handler',
+}
 
 # Values are validated lazily by the diagnostic service, not during startup.
 DIAGNOSTICS_DIR = os.environ.get(
@@ -155,6 +183,10 @@ VIDEO_EDITOR_STORAGE_ROOT = Path(os.environ.get(
 VIDEO_EDITOR_INBOX = Path(os.environ.get(
     'VIDEO_EDITOR_INBOX', VIDEO_EDITOR_STORAGE_ROOT / 'inbox'
 )).resolve()
+# Opt-in is experimental: Node/browser descendant shutdown is not safety-certified.
+VIDEO_EDITOR_EXTERNAL_GRAPHICS_ENABLED = os.environ.get(
+    'VIDEO_EDITOR_EXTERNAL_GRAPHICS_ENABLED', 'false'
+).lower() == 'true'
 FFMPEG_PATH = os.environ.get('FFMPEG_PATH', 'ffmpeg')
 FFPROBE_PATH = os.environ.get('FFPROBE_PATH', 'ffprobe')
 VIDEO_EDITOR_STUB_MODE = os.environ.get(

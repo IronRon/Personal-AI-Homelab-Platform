@@ -19,6 +19,31 @@ from contextvars import ContextVar
 from apps.core.diagnostics import log_event
 
 _diagnostic_context = ContextVar('video_process_diagnostic_context', default={})
+_shutdown_guard = ContextVar('video_process_shutdown_guard', default=None)
+SHUTDOWN_SECONDS = 3
+
+
+@contextmanager
+def process_shutdown_guard(pending, confirmed):
+    """Worker lease-fenced DB markers; no transaction spans child execution."""
+    token = _shutdown_guard.set({'pending': pending, 'confirmed': confirmed, 'uncertain': False})
+    try:
+        yield
+    finally:
+        _shutdown_guard.reset(token)
+
+
+def mark_shutdown_pending(*, uncertain=False):
+    guard = _shutdown_guard.get()
+    if guard is not None:
+        guard['pending']()  # Must commit before any owned/external child starts.
+        guard['uncertain'] |= uncertain
+
+
+def _mark_shutdown_confirmed():
+    guard = _shutdown_guard.get()
+    if guard is not None and not guard['uncertain']:
+        guard['confirmed']()
 
 
 @contextmanager
@@ -40,6 +65,10 @@ def _process_event(event_type, *, exception=None):
 
 class ProcessCancelled(Exception):
     """Internal signal: owned processes stopped; caller must clean staging next."""
+
+
+class ProcessShutdownUnconfirmed(RuntimeError):
+    """No terminal job outcome is safe: child/group shutdown was not proven."""
 
 
 class _WindowsJob:
@@ -168,7 +197,8 @@ class _WindowsJob:
             time.sleep(.01)
 
     def close(self):
-        self.api.CloseHandle(self.handle)
+        if not self.api.CloseHandle(self.handle):
+            raise self.ctypes.WinError(self.ctypes.get_last_error())
 
 
 def check_cancelled(cancel_check):
@@ -216,10 +246,12 @@ def _darwin_exited_group_leader_only(process):
 
 def run_process(command, *, cancel_check=None, timeout=14400, grace_seconds=2,
                 poll_seconds=0.1, cwd=None, env=None):
-    """Run trusted argv; stop/reap before return or raise (also on callback errors).
+    """Run trusted argv; completion/cancellation requires proven tree shutdown.
 
     No stdout contract: stdout is discarded; stderr retains only the last 16 KiB.
     No JobCancellationAcknowledged here: the staging owner must clean up first.
+    Unknown shutdown raises ProcessShutdownUnconfirmed, never ProcessCancelled.
+    POSIX ownership requires no external reaper and descendants staying in-group.
     Windows requires console process-group signaling for graceful CTRL_BREAK;
     where unavailable it falls back to forced Job Object termination after grace.
     """
@@ -228,11 +260,18 @@ def run_process(command, *, cancel_check=None, timeout=14400, grace_seconds=2,
             or timeout <= 0 or grace_seconds < 0 or poll_seconds <= 0):
         raise ValueError('Expected argv and positive process limits.')
     check_cancelled(cancel_check)
+    if os.name != 'nt' and not all(hasattr(os, name) for name in (
+        'waitid', 'P_PID', 'WEXITED', 'WNOHANG', 'WNOWAIT',
+    )):
+        raise RuntimeError('This platform cannot pin the owned process during shutdown.')
+    if os.name != 'nt' and signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError('Owned process supervision requires default child reaping.')
     windows_job = _WindowsJob() if os.name == 'nt' else None
     process = None
     reader = None
     tail = deque(maxlen=4)
     stopped = False
+    signals_sent = False
     timed_out = False
     failure_event = None
     failure_exception = None
@@ -245,6 +284,7 @@ def run_process(command, *, cancel_check=None, timeout=14400, grace_seconds=2,
             tail.append(chunk)
 
     def stop_tree(graceful):
+        nonlocal signals_sent
         if windows_job:
             if not windows_job.attached and process.poll() is None:
                 process.kill()
@@ -257,6 +297,12 @@ def run_process(command, *, cancel_check=None, timeout=14400, grace_seconds=2,
             windows_job.stop()
         else:
             def send(sig):
+                if process.returncode is not None:
+                    raise ProcessShutdownUnconfirmed('Owned leader was reaped before shutdown signaling.')
+                try:
+                    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                except OSError as exc:
+                    raise ProcessShutdownUnconfirmed('Owned leader identity could not be pinned.') from exc
                 try:
                     os.killpg(process.pid, sig)
                     return True
@@ -266,23 +312,44 @@ def run_process(command, *, cancel_check=None, timeout=14400, grace_seconds=2,
                     if _darwin_exited_group_leader_only(process):
                         return False
                     raise
-            if graceful and send(signal.SIGTERM):
+            if not signals_sent and graceful and send(signal.SIGTERM):
                 deadline = time.monotonic() + grace_seconds
                 while time.monotonic() < deadline:
-                    process.poll()  # reap the direct child even if it exits early
-                    # Do not probe killpg(..., 0): macOS/sandbox permission for
-                    # that probe can differ from sending the actual signals.
-                    # Keep the grace period for descendants even if the direct
-                    # child exited, then escalate the owned group unconditionally.
+                    # Do not reap: the owned leader pins the numeric group until
+                    # the last destructive signal has been sent.
                     time.sleep(min(poll_seconds, max(0, deadline - time.monotonic())))
-            send(signal.SIGKILL)
-        process.wait()
+            if not signals_sent:
+                send(signal.SIGKILL)
+                signals_sent = True  # Never repeat group signals after leader.wait().
+        deadline = time.monotonic() + SHUTDOWN_SECONDS
+        if not windows_job and sys.platform == 'darwin':
+            # A kernel group query must show only our pinned, exited leader.
+            # EPERM or a surviving descendant is NOT shutdown confirmation.
+            while not _darwin_exited_group_leader_only(process):
+                if time.monotonic() >= deadline:
+                    raise ProcessShutdownUnconfirmed('Owned process-group shutdown could not be confirmed.')
+                time.sleep(poll_seconds)
+        process.wait(timeout=max(.01, deadline - time.monotonic()))
+        if not windows_job and sys.platform != 'darwin':
+            # No more destructive signals after reaping (PID reuse). ESRCH is
+            # proof of group absence; leader exit or EPERM is not.
+            while True:
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    break
+                except OSError as exc:
+                    raise ProcessShutdownUnconfirmed('Owned process-group shutdown could not be confirmed.') from exc
+                if time.monotonic() >= deadline:
+                    raise ProcessShutdownUnconfirmed('Owned process-group shutdown could not be confirmed.')
+                time.sleep(poll_seconds)
 
     try:
         options = (
             {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP | 0x00000004}
             if windows_job else {'start_new_session': True}
         )
+        mark_shutdown_pending()
         process = subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, shell=False, cwd=cwd, env=env, **options,
@@ -295,7 +362,11 @@ def run_process(command, *, cancel_check=None, timeout=14400, grace_seconds=2,
         deadline = time.monotonic() + timeout
         while True:
             check_cancelled(cancel_check)
-            if process.poll() is not None:
+            exited = (
+                process.poll() is not None if windows_job else
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+            )
+            if exited:
                 break
             if time.monotonic() >= deadline:
                 timed_out = True
@@ -304,7 +375,9 @@ def run_process(command, *, cancel_check=None, timeout=14400, grace_seconds=2,
         # A successful parent must not leave background descendants behind.
         stop_tree(graceful=True)
         stopped = True
-        reader.join()
+        reader.join(timeout=SHUTDOWN_SECONDS)
+        if reader.is_alive():
+            raise ProcessShutdownUnconfirmed('Owned process output shutdown could not be confirmed.')
         check_cancelled(cancel_check)
         if process.returncode:
             diagnostic = b''.join(tail).decode('utf-8', errors='replace')[-3000:]
@@ -317,26 +390,61 @@ def run_process(command, *, cancel_check=None, timeout=14400, grace_seconds=2,
         if process is not None:
             failure_event, failure_exception = 'process.cancelled', exc
         raise
+    except ProcessShutdownUnconfirmed as exc:
+        guard = _shutdown_guard.get()
+        if guard is not None:
+            guard['uncertain'] = True
+        failure_event, failure_exception = 'process.failed', exc
+        raise
     except Exception as exc:
         failure_event = 'process.timed_out' if timed_out else 'process.failed'
         failure_exception = exc
         raise
     finally:
+        shutdown_error = None
         try:
             if process is not None and not stopped:
                 stop_tree(graceful=True)
+                stopped = True
+        except Exception as exc:
+            shutdown_error = exc
         finally:
             if windows_job:
                 # Kill-on-close must happen even if shutdown confirmation failed,
                 # before waiting on a pipe potentially inherited by descendants.
-                windows_job.close()
+                try:
+                    windows_job.close()
+                except Exception as exc:
+                    shutdown_error = shutdown_error or exc
             if process is not None:
                 # If assignment/resume failed, the still-suspended child is owned too.
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=SHUTDOWN_SECONDS)
+                except Exception as exc:
+                    shutdown_error = shutdown_error or exc
                 if reader:
-                    reader.join()
-                process.stderr.close()
+                    reader.join(timeout=SHUTDOWN_SECONDS)
+                # Buffered close can block behind a reader whose pipe is still
+                # held by an unconfirmed descendant. Leave that daemon alone.
+                if reader is None or not reader.is_alive():
+                    try:
+                        process.stderr.close()
+                    except Exception as exc:
+                        shutdown_error = shutdown_error or exc
+                else:
+                    shutdown_error = shutdown_error or ProcessShutdownUnconfirmed(
+                        'Owned process output shutdown could not be confirmed.'
+                    )
+        if shutdown_error is not None:
+            guard = _shutdown_guard.get()
+            if guard is not None:
+                guard['uncertain'] = True
+            _process_event('process.failed', exception=shutdown_error)
+            raise ProcessShutdownUnconfirmed(
+                'Process shutdown is unconfirmed; operator verification is required.'
+            ) from shutdown_error
+        _mark_shutdown_confirmed()
         if failure_event:
             _process_event(failure_event, exception=failure_exception)

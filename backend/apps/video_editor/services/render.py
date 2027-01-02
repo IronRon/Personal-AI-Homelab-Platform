@@ -13,7 +13,7 @@ from apps.video_editor.models import VideoJob
 from .media import resolve_asset_path, storage_root
 from .render_options import MAX_CROSSFADE_CLIPS, TRANSITION_DURATION_MS
 from .render_snapshot import load_render_snapshot_for_worker
-from .process_runner import ProcessCancelled, check_cancelled, run_process
+from .process_runner import ProcessCancelled, ProcessShutdownUnconfirmed, check_cancelled, mark_shutdown_pending, run_process
 
 MAX_RENDER_COMMAND_SECONDS = 4 * 60 * 60
 MAX_RENDER_CLIPS = 500
@@ -129,11 +129,14 @@ def _render_arcade_card(ffmpeg, output_path, seconds, outro=False):
 def _render_graphic(*, preset_id, slot, duration_seconds, output_path):
     """Lazy adapter boundary; graphics.py owns renderer availability and CLI details."""
     from .graphics import render_graphic
+    from .render_options import require_external_graphics_enabled
 
+    require_external_graphics_enabled()
     # graphics.py is a separate, currently unsupervised Node/browser boundary.
     # Never acknowledge a job cancellation after entering it.
     state = _unsupervised_graphics.get()
     if state is not None:
+        mark_shutdown_pending(uncertain=True)
         state[0] = True
     return render_graphic(
         preset_id=preset_id,
@@ -359,7 +362,7 @@ def _remove_owned_output(staged, output):
 
 def render_job(job_id):
     # Lazy import: jobs imports this module while defining the shared contract.
-    from .jobs import JobCancellationAcknowledged, cancellation_requested
+    from .jobs import JobCancellationAcknowledged, JobCancellationUnconfirmed, cancellation_requested
 
     token = _cancel_check.set(lambda: cancellation_requested(job_id))
     unsafe = [False]
@@ -368,14 +371,18 @@ def render_job(job_id):
         try:
             check_cancelled(_cancel_check.get())
             _render_job(job_id)
-        except ProcessCancelled as exc:
+        except Exception as exc:
             # _render_job's TemporaryDirectory has exited and _run has reaped.
+            if isinstance(exc, ProcessShutdownUnconfirmed):
+                raise
             if unsafe[0]:
-                raise RuntimeError(
+                raise JobCancellationUnconfirmed(
                     'Cancellation pending: the graphics adapter cannot acknowledge '
                     'owned Node/browser shutdown. Operator verification is required.'
                 ) from exc
-            raise JobCancellationAcknowledged() from exc
+            if isinstance(exc, ProcessCancelled):
+                raise JobCancellationAcknowledged() from exc
+            raise
     finally:
         _unsupervised_graphics.reset(graphics_token)
         _cancel_check.reset(token)
@@ -388,6 +395,8 @@ def _render_job(job_id):
         clips, options, graphics, transition_duration_ms,
         targeted_effects, targeted_transitions, snapshot_version,
     ) = load_render_snapshot_for_worker(job)
+    from .render_options import require_graphics_options_enabled
+    require_graphics_options_enabled(graphics)
     transition_seconds = transition_duration_ms / 1000
     targeted_effect_indexes = {
         item['clip_index'] for item in targeted_effects

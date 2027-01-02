@@ -3,6 +3,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest import skipUnless
@@ -11,6 +12,8 @@ from unittest.mock import patch
 from django.core.exceptions import ValidationError
 from django.test import TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
+from apps.core.owner_test_support import OwnerTestCase
 
 from apps.assistant.services.ollama import OllamaChatResponse
 from .models import MediaAsset, Transcript, TranscriptSegment, VideoClip, VideoJob, VideoProject
@@ -28,7 +31,7 @@ OPTIONS = {
 }
 
 
-class RenderPresetTests(TestCase):
+class RenderPresetTests(OwnerTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -120,6 +123,10 @@ class RenderPresetTests(TestCase):
         with self.assertRaises(ValidationError):
             job.save()
         job.refresh_from_db()
+        VideoJob.objects.filter(pk=job.pk).update(
+            status=VideoJob.RUNNING, worker_token='a' * 32, started_at=timezone.now(),
+            lease_expires_at=timezone.now() + timedelta(minutes=5),
+        )
         with patch('apps.video_editor.services.drafting.OllamaService') as service:
             service.return_value.get_model_capabilities.return_value = frozenset({'completion'})
             service.return_value.chat_messages.return_value = OllamaChatResponse(content=json.dumps({
@@ -128,7 +135,7 @@ class RenderPresetTests(TestCase):
                     'start_seconds': 2, 'end_seconds': 3,
                 }],
             }))
-            draft_job(job.pk)
+            draft_job(job.pk, worker_token='a' * 32)
         render = VideoJob.objects.get(job_type=VideoJob.RENDER)
         self.assertEqual(render.render_snapshot['options'], OPTIONS)
 

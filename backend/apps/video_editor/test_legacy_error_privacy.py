@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from django.test import TestCase, override_settings
 from django.urls import reverse
+from apps.core.owner_test_support import OwnerTestCase
 
 from apps.core.diagnostics import read_events
 from .models import VideoJob, VideoProject, VideoRun, VideoRunPhase
@@ -24,11 +25,13 @@ SECRETS = ('SYNTHETIC-token-123', '/private/synthetic/input.mp4', 'provider-exce
 RAW_ERROR = ' '.join(SECRETS)
 
 
-class LegacyErrorPrivacyTests(TestCase):
+class LegacyErrorPrivacyTests(OwnerTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='legacy-job-privacy-')
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name).resolve()
+        (root / 'inbox').mkdir()
+        (root / 'inbox' / 'ambiguous.mp4').write_bytes(b'synthetic recording')
         settings = override_settings(
             VIDEO_EDITOR_STORAGE_ROOT=root / 'storage', VIDEO_EDITOR_INBOX=root / 'inbox',
             DIAGNOSTICS_DIR=root / 'diagnostics', OLLAMA_MODEL='fake-local',
@@ -43,7 +46,7 @@ class LegacyErrorPrivacyTests(TestCase):
 
     def assert_public_delivery_excludes_secrets(self, run=None):
         run = self.run if run is None else run
-        self.assertNotIn('_auth_user_id', self.client.session)
+        self.assertIn('_auth_user_id', self.client.session)
         responses = {
             'project': self.client.get(reverse('video_project_detail', args=[self.project.pk])),
             'list': self.client.get(reverse('video_project_list')),

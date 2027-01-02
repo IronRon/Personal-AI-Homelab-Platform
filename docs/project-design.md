@@ -1,8 +1,8 @@
 # Personal AI Homelab Platform — Living Project Design
 
 > **Document status:** Living design document — early research and design  
-> **Version:** 1.0.0
-> **Last updated:** 2026-12-25
+> **Version:** 1.2.2
+> **Last updated:** 2026-12-30
 > **Research snapshot:** 2026-10-11  
 > **Intended path:** `docs/project-design.md`  
 > **Implementation status:** Food is in early implementation; platform-wide architecture remains provisional
@@ -218,7 +218,7 @@ The detailed, living specification is maintained in [docs/modules/food-design.md
 - The optional batch reference uses `SET_NULL`: deleting a batch preserves the consumption entry's source name and nutrition/cost snapshots. Batch-backed entries remain protected from catalogue-based recalculation.
 - Recipe and batch models/services use the current Django app, database, and service patterns. No worker, queue, AI runtime, MCP integration, external database, or separate service was added for this feature.
 
-Recipe plans can be loaded into editable actual ingredient rows during batch creation. Accounting, receipt grouping/imports, purchase-to-inventory integration, Quick Add promotion into reusable FoodItems, cumulative batch availability/inventory, batch editing/recalculation, count-based portions and conversions, and arbitrary manual total overrides remain deferred. AI/API integration and final MVP desktop/mobile polish are also outstanding.
+Recipe plans can be loaded into editable actual ingredient rows during batch creation. Accounting, receipt grouping/imports, purchase-to-inventory integration, Quick Add promotion into reusable FoodItems, cumulative batch availability/inventory, batch editing/recalculation, count-based portions and conversions, and arbitrary manual total overrides remain deferred. Food AI integration and final MVP desktop/mobile polish are also outstanding. The current owner-only Food resource API is documented in the [REST API v1 guide](API.md); this does not complete the broader AI integration.
 
 ### Candidate entities
 
@@ -367,7 +367,13 @@ The project should not assume Studio-only features or undocumented automation be
 
 **Implementation status (2026-11-16; graphics update 2026-12-16):** The first local deterministic workflow now exists in `backend/apps/video_editor/`. It supports project creation, local inbox imports with copy/hash verification, FFprobe metadata, manual facecam offset, timestamp-based gameplay clip selection, a database-backed render queue, and FFmpeg export. The initial output is 1920×1080 at 30 FPS with H.264/AAC; an imported facecam is overlaid in the lower-right corner. It intentionally does not require an LLM.
 
-The documented operating model remains one manually started worker process, launched with `python manage.py run_video_worker`; it polls queued jobs and scans for interrupted guided-run attempts. The worker uses attempt tokens, heartbeats and expiring leases. For an eligible guided run, recovery waits for the lease to expire and the per-job operating-system lock to become available, then revalidates source content and prior completed checkpoints where applicable. It pauses for an explicit retry rather than automatically restarting; invalid or missing evidence blocks safe retry. This recovery is specific to guided runs, not legacy standalone jobs. A forcible process kill can still leave orphan staging files or native media processes that need operator inspection. Workers sharing a database must use the same managed storage and reliable OS file locks. Local transcription, interval-based source-frame extraction, deterministic audio cues, and bounded Ollama drafting are also supported; see the [Video Editor design](modules/video-editor-design.md). Preview/timeline editing and edited-output subtitles remain deferred. Manual clip reordering, code-owned FFmpeg cards/color/dips, and video-and-audio crossfades are implemented. Optional separate Node adapters add the fixed Remotion pulse intro and HyperFrames arcade outro; FFmpeg normalizes these graphics and assembles the final video. The project page exposes a CSRF-protected, project-scoped POST control to revoke an approved render-style proposal; revocation preserves clips/draft and affects future exports only, leaving queued snapshots unchanged. An approved targeted transition requires adjacent included clips; if reordered apart, restore adjacency or revoke approval before a future export. The adapters are not required for normal FFmpeg renders and their actual output/Windows behavior remains unverified. Broader Remotion overlays and HyperFrames essay scenes remain proposed. See [optional graphics setup](../graphics/README.md).
+The documented operating model remains one manually started worker process, launched with `python manage.py run_video_worker`; it polls queued jobs and scans for interrupted guided-run attempts. The worker uses attempt tokens, heartbeats and expiring leases. For an eligible guided run, recovery waits for the lease to expire and the per-job operating-system lock to become available, then revalidates source content and prior completed checkpoints where applicable. It pauses for an explicit retry rather than automatically restarting; invalid or missing evidence blocks safe retry. This recovery is specific to guided runs, not legacy standalone jobs. A forcible process kill can still leave orphan staging files or native media processes that need operator inspection. A standalone job may remain `RUNNING` after a persistent database failure prevents recording its terminal state; operator reconciliation is required. Workers sharing a database must use the same managed storage and reliable OS file locks. Local transcription, interval-based source-frame extraction, deterministic audio cues, and bounded Ollama drafting are also supported; see the [Video Editor design](modules/video-editor-design.md). Preview/timeline editing and edited-output subtitles remain deferred. Manual clip reordering, code-owned FFmpeg cards/color/dips, and video-and-audio crossfades are implemented. Optional separate Node adapters add the fixed Remotion pulse intro and HyperFrames arcade outro; FFmpeg normalizes these graphics and assembles the final video. The project page exposes a CSRF-protected, project-scoped POST control to revoke an approved render-style proposal; revocation preserves clips/draft and affects future exports only, leaving queued snapshots unchanged. An approved targeted transition requires adjacent included clips; if reordered apart, restore adjacency or revoke approval before a future export. **Auto-approval is not safe to rely on:** preparation and consent-manifest checks do not prevent source bytes changing during inference, and there is no manual draft-approval gate. The adapters are not required for normal FFmpeg renders and their actual output/Windows behavior remains unverified. Broader Remotion overlays and HyperFrames essay scenes remain proposed. See [optional graphics setup](../graphics/README.md) and the [REST API v1 queue and approval notes](API.md#video-revisions-queues-and-approval-boundary).
+
+**Video process-supervision status (2027-01-01):** Remotion/HyperFrames are now disabled by default under `VIDEO_EDITOR_EXTERNAL_GRAPHICS_ENABLED`; opt-in is experimental and not safety-certified. When enabled, the graphics adapter can complete without proof that its browser child has shut down; setup failures after its uncertain-shutdown marker is written can leave a running job marked shutdown-unconfirmed. Guided-run FFprobe inspection and standalone frame/audio worker paths bypass the common persisted process markers. These findings are limited to those paths, not every Video job; the default-off restriction does not fix them. The supplied flag-focused result was 293 tests passed, with independent review reporting no bypass. See [external graphics guidance](../backend/apps/video_editor/EXTERNAL_GRAPHICS.md) and the [source-scoped API notes](API.md#video-revisions-queues-and-approval-boundary).
+
+**Current Video preparation and validation:** Guided Create uses reservations, a consent manifest and synchronous source copying before queueing. Blocked disk reads and orphan staging can require operator intervention; ambiguous retries must retain the exact key and inputs. These controls do not make footage immutable. The new project-scoped standalone render download verifies a recorded checksum and streams the same descriptor, but same-user in-place writes remain possible; its Windows route fails closed. Video upload is unimplemented and blocks Android uploads; investigation has stopped. No upload endpoint, guard, models or migration `0018` shipped, and no WSGI-only upload design was shipped. The conceptual cross-process database admission prototype was removed because safe cleanup was unproven. See the [API download contract](API.md#video-editor) and [preparation recovery](modules/video-editor-design.md#progress-recovery-revisions-and-boundaries).
+
+Supplied verification: an isolated 1,166-test full suite passed with no reported skips on a byte-verified snapshot before subsequent download changes. Subsequent download-focused tests passed 18, and an FFmpeg-only synthetic app render test passed without the worker. The latest isolated full suite passed 1,182 tests with no reported skips, using actual middleware but disabled Assistant migrations and test URLs. The supplied development migration result recorded 44/44 graph nodes and no drift.
 
 **Acceptance target:** Given 2–5 local gaming clips and an explicit order, the platform creates a job, verifies input files, concatenates or safely transcodes them, reports progress in the dashboard, and records the final output path and result.
 
@@ -920,6 +926,70 @@ Prefer the simplest mechanism that satisfies the boundary:
 
 Do not create REST endpoints for every internal function. Add endpoints when a browser, external integration, or separately deployed component needs them.
 
+**Implemented:** A Django REST Framework foundation is mounted at `/api/v1/`.
+The current source also mounts owner-only Core, Food, Video, and experimental
+saved-Assistant routes. Their exact paths, methods, response shapes, filters,
+pagination, authentication/CSRF lifecycle, idempotency and known gaps are
+inventoried in the [source-verified REST API v1 guide](API.md); that guide is
+not a generated OpenAPI schema. `GET /api/v1/health/` is anonymous and returns
+only static liveness plus API version. Owner-only `GET /api/v1/readiness/`
+checks the database only; neither endpoint establishes worker, Ollama, or host
+readiness.
+
+API and JSON access uses sanitized 401/403 errors for anonymous/non-owner
+requests, session authentication, owner access, and CSRF on session-authenticated
+mutations. DRF and API middleware normalize handled errors, including unknown
+versioned paths and unexpected server errors, to a safe error envelope. This
+foundation does not provide native-device credentials, login throttling, or
+remote-deployment hardening. The saved Assistant API remains experimental;
+the supplied development migration results report Assistant `0001`–`0003`, Core
+`0001` and subsequently Video `0017` applied, 44/44 graph nodes recorded, no
+drift, and no database reset. Video `0017` preceded subsequent changes; no new
+migration exists yet. The scratch `0016 → 0017 → 0016 → 0017` cycle passed,
+including FAILED/PREPARING cases, but reversing `0017` destroys preparation and
+consent data. Other database migration status is not established. Video guided
+auto-approval still has a source-byte race and no manual draft gate; manual
+REST render enqueue has no durable idempotency.
+Polling and pagination are present in domain routes, but a formal OpenAPI
+schema and native-device authentication remain unimplemented.
+
+### Local system and Ollama monitoring (Phase 3)
+
+The existing configured-owner session gate and DRF permission protect read-only
+`GET /api/v1/system/monitoring/` and `GET /api/v1/system/ollama/`. Denials remain
+401/403 and responses are no-store. There are no writes, schema changes, new
+dependencies, native clients or remote-deployment guarantees.
+
+System output contains `sampled_at` (UTC completion), `cache` and metrics as
+`{"state":"available"|"unavailable","value":number|null,"unit":string}`.
+Windows uses `GetTickCount64`, `GlobalMemoryStatusEx` and a 100 ms
+`GetSystemTimes` delta; Linux reads fixed `/proc/uptime`, `/proc/meminfo` and
+`/proc/stat` (idle includes iowait). Memory is physical total and available,
+in bytes. CPU is aggregate percentage and logical count. Root-filesystem disk
+total/free in bytes uses the server's current drive root on Windows and `/` on
+POSIX; it is not an inventory of disks. CPU count and disk are supported on
+macOS, while uptime, memory and CPU utilization are unavailable there. GPU
+utilization, memory and temperature are unavailable everywhere. Errors and
+unsupported measurements are null, while measured zero remains available.
+There are no hardware subprocesses or exposed paths.
+
+Ollama uses Assistant's bounded, validated installed-model discovery, with a
+configured timeout clamped to 1–3 seconds. States are `installed`, `empty`,
+`unavailable` (connection), `timeout`, and `provider_error` (HTTP or invalid
+response/configuration); `models` is null on failures, and `loaded` is always
+`unknown`. It runs no inference and indicates neither model readiness nor worker
+liveness. The existing transport permits configured non-loopback endpoints,
+proxies and redirects; its socket timeout is not a total wall-clock deadline.
+Only trusted local configuration provides the intended local operation.
+
+Each independent, process-local cache serializes refreshes and retains successes
+and failures for 10 seconds after sample completion. `cache.age_seconds` uses
+monotonic elapsed time and `cache.ttl_seconds` describes the refresh threshold.
+Concurrent callers wait for a refresh; no stale sample is served while it runs.
+Processes can disagree, and individual measurements precede `sampled_at`.
+Synthetic tests use fake OS counters and provider responses; target Windows,
+actual hardware and a real Ollama installation have not been verified.
+
 Candidate platform endpoints later:
 
 ```text
@@ -1124,6 +1194,86 @@ Use a lightweight chart library when actual historical data exists. Do not build
 
 Tailscale is attractive for this project because it provides an encrypted private network between devices without requiring public inbound ports. Authentication is still useful at the application layer.
 
+### Single-owner browser authentication (Phase 2)
+
+**Approved and implemented:** One explicitly configured trusted human owner.
+`HOMELAB_OWNER_USERNAME` must exactly identify an existing active Django user;
+absent, unknown and inactive identities fail closed. No enrollment, first-user
+selection, ownership reassignment or per-record migration is performed. All
+existing Food, Assistant and Video data belongs to this owner. Do not recycle the
+configured username or use configuration changes to transfer ownership.
+
+Middleware after Django authentication gates requests before view callbacks,
+including GETs, POSTs, downloads and unresolved/future paths. Other authenticated
+users—including staff and superusers—are forbidden. The policy is independent of
+DEBUG, Tailscale, IP/Host headers and network location. API/JSON/AJAX access failures
+return `{"error": {"code": "...", "message": "...", "fields": {}}}` with anonymous
+401 and non-owner 403; browser navigation redirects to `/auth/login/?next=...`.
+CSRF failures on JSON endpoints return the same sanitized 403 shape.
+
+Django's owner-restricted AuthenticationForm/LoginView reuse `admin/login.html`,
+without requiring staff for ordinary application login. Admin still requires
+staff permissions and diagnostics still requires active superuser status, **in
+addition to** the owner gate. Login uses Django's safe-next handling and rotates
+the session key and CSRF token. Logout is POST/CSRF-only and flushes the session.
+Assistant's custom session backend, pending-write confirmations, session permission
+switches and concurrency rules are retained; authorization does not approve a write.
+Private responses use private/no-store/no-cache controls and nosniff.
+
+#### Route inventory and access policy
+
+Inventory verified from root and every application URLconf before implementation.
+Below, paths are relative to their mount; `<id>` preserves the existing converter
+(integer IDs except Video project/run UUIDs and action/direction strings).
+All listed domain paths are private for **every method**. This is an inventory,
+not a new API or permission to mutate with GET.
+
+| Mount | Existing paths / policy |
+| --- | --- |
+| `/` | Empty path (home): owner |
+| `/food/` | Empty path, `catalogue/`, `new/`, `today/`, `log/`, `quick-add/`, `history/`, `cost-history/`, `purchases/new/` |
+| `/food/` | `consumption/<pk>/edit/`, `consumption/<pk>/delete/` |
+| `/food/` | `recipes/`, `recipes/new/`, `recipes/<pk>/`, `recipes/<pk>/edit/`, `recipes/<recipe_pk>/ingredients/new/`, `recipes/<recipe_pk>/ingredients/<pk>/edit/`, `recipes/<recipe_pk>/ingredients/<pk>/delete/` |
+| `/food/` | `batches/`, `batches/new/`, `batches/<batch_pk>/consumption/new/`, `batches/<pk>/`, `<pk>/`, `<pk>/edit/`, `<food_item_pk>/prices/new/`, `<food_item_pk>/prices/<pk>/edit/` |
+| `/assistant/` | Empty path, `new/` |
+| `/assistant/` | `api/chat/`, `api/models/`, `api/thinking/`, `api/profiles/`, `api/configuration/apply/`, `api/settings/`, `api/food-action/confirm/`, `api/food-action/cancel/`: JSON 401/403 |
+| `/video/` | Empty path, `how-it-works/`, `new/`, `<project_id>/` |
+| `/video/<project_id>/` | `guided/`, `guided/<run_id>/`, `guided/<run_id>/status/` (JSON 401/403), `guided/<run_id>/decision/`, `guided/<run_id>/action/<action>/`, `guided/<run_id>/tracks/`, `guided/<run_id>/download/` |
+| `/video/<project_id>/` | `draft/ollama/`, `draft/suggestions/<suggestion_id>/add/`, `draft/<draft_id>/approve-render-proposal/`, `draft/<draft_id>/revoke-render-proposal/`, `draft/stub/`, `draft/stub/<suggestion_index>/add/` |
+| `/video/<project_id>/` | `pairings/<asset_id>/`, `import/`, `assets/<asset_id>/transcribe/`, `assets/<asset_id>/transcript.srt`, `assets/<asset_id>/audio/analyze/`, `assets/<asset_id>/frames/extract/`, `assets/<asset_id>/frames/<frame_id>/`, `sync/` |
+| `/video/<project_id>/` | `clips/add/`, `clips/<clip_id>/edit/`, `clips/<clip_id>/move/<direction>/`, `clips/<clip_id>/toggle/`, `clips/<clip_id>/delete/`, `render/`, `jobs/<job_id>/download/` |
+| `/diagnostics/` | Empty path, `runs/<run_id>/`, `runs/<run_id>/export/`: owner plus active superuser; export remains POST/CSRF |
+| `/admin/` | Django admin index, app/model lists, object CRUD/history, password change, autocomplete, JS i18n and logout: owner plus normal Django admin permissions; `/admin/login/` now uses the public owner-only form |
+| `/api/v1/` | `health/`: public static GET liveness; `auth/csrf/`: public GET; `auth/login/`: public CSRF-protected POST; `auth/logout/`, `readiness/`, `version/`, `system/monitoring/`, and `system/ollama/`: owner-only; all domain API routes and unknown/future paths owner-only |
+| New auth routes | `/auth/login/`: public owner-only login form; `/auth/logout/`: owner-only POST/CSRF logout |
+| Static / media / unknown | Django staticfiles serves only public UI assets outside normal app middleware; no public media URL mount. Similar prefixes and unknown/future private paths are not exemptions |
+
+Automated tests traverse the complete URL tree with synthetic converter values
+and ordinary real clients for anonymous/non-owner GET and POST requests, separately
+checking admin, public endpoints, configuration failure, disabled users, JSON
+errors, CSRF, safe redirects, login rotation and logout. Existing workflow suites
+use an authenticated synthetic-owner client, not a middleware bypass.
+
+**Fresh isolated validation (2026-12-30):** 770 tests passed across Core,
+Assistant, Food and Video; Django system checks passed and
+`makemigrations --check --dry-run` reported no changes. The test run used Django's
+temporary test database, disabled dotenv loading and redirected diagnostics to
+session-state storage. Initial fixture failures were corrected without changing
+domain logic. These results are not real-provider, real-data, Windows or browser
+interaction verification.
+
+**Deployment limitations:** Existing DEBUG/development host settings are not
+hardened. Session cookies are HttpOnly/SameSite=Lax; CSRF remains enabled. Set
+`DJANGO_COOKIE_SECURE=true` with HTTPS, and configure trusted hosts/transport/host
+security separately. No real users, databases or media were inspected or modified.
+No native devices, credential issuance or remote transport were validated.
+
+**Native-device plan only:** First specify a separate explicitly owner-authorized
+device enrollment flow, credential storage, expiration/rotation/revocation and
+lost-device behavior. Review permissions for each narrowly exposed domain API;
+do not treat native apps as CSRF-exempt browser sessions or add shared tokens by
+default. Implementation requires another approved milestone.
+
 ### Centralized diagnostics (current code)
 
 The current Core implementation uses a dedicated Python logger and a closed schema to write UTC structured JSONL, rather than forwarding arbitrary application loggers. Middleware generates a request UUID instead of trusting a request header; instrumented Video transitions and supervised processes attach available project, run, phase and job IDs. Video transition events are emitted after transaction commit. Correlation is partial, not a complete audit trail.
@@ -1132,7 +1282,7 @@ Each event permits only predefined types, components, severity, bounded categori
 
 This schema is not a platform-wide error-sanitization boundary. New phase-less Video job failures store a fixed safe message, and the project page masks historical phase-less error text; existing database rows are not rewritten, and other stored data is not thereby sanitized. The diagnostic reader supports request-ID filtering, but the system page does not expose that filter.
 
-The active Django superuser check applies independently to the system page, run detail and export; anonymous requests go to existing admin login, other authenticated users are forbidden. Responses use private no-store/no-cache controls and `nosniff`; export is a CSRF-protected POST. This boundary does not change ordinary Video access. Current `DEBUG = True` settings are development-only, not a hardened deployment. Setup, settings, permissions, backup and recovery are in the [README](../README.md#centralized-diagnostics-setup-and-recovery).
+The active Django superuser check applies independently to the system page, run detail and export, now behind the configured-owner gate; anonymous browser requests go to owner login, other authenticated users are forbidden. Responses use private no-store/no-cache controls and `nosniff`; export is a CSRF-protected POST. Ordinary Video access now requires the owner too. Current `DEBUG = True` settings are development-only, not a hardened deployment. Setup, settings, permissions, backup and recovery are in the [README](../README.md#centralized-diagnostics-setup-and-recovery).
 
 The per-host stream uses a common advisory OS lock for appends, rotation and reads, with all cooperating processes using the same outside-repository directory and configuration. Reads validate the stored schema and scan at most 2 MiB / 2000 lines, returning newest first in shifting bounded pages. The run ZIP contains at most 100 retained events and 100 phase records, excludes exception frames and is bounded to 1 MiB; it indicates unavailable or truncated data. It is a sanitized snapshot, not an uploaded report or retrospective reconstruction. See [Video diagnostics](modules/video-editor-design.md#guided-run-diagnostics).
 
@@ -1339,7 +1489,7 @@ Do not test destructive migrations or AI write tools against the only copy of re
 
 **Dependencies:** Phase 0 findings.
 
-**Current status:** The Django project, Core and Food apps, SQLite configuration, shared templates, Food migrations, and tested Food catalogue/consumption workflows exist. The Assistant app now provides a limited Ollama-backed chat with Food tools and session-scoped settings. User-facing authentication flows, a common Job model, a provider-agnostic AI abstraction, domain-level AI activity/audit records beyond the current bounded provider diagnostics, persistent conversation archives, and long-term assistant memory remain future work.
+**Current status:** The Django project, Core and Food apps, SQLite configuration, shared templates, Food migrations, and tested Food catalogue/consumption workflows exist. Assistant supports Ollama-backed chat with Food tools, session-scoped settings and the separately approved persistent conversation/Food proposal slice below. Phase 2 single-owner browser authentication is implemented (see security above); a common Job model, provider-agnostic AI abstraction, platform-wide activity audit and long-term assistant memory remain future work.
 
 **Implemented Assistant milestone (limited slice):**
 
@@ -1349,10 +1499,157 @@ Do not test destructive migrations or AI write tools against the only copy of re
 - The profile prompt is passed separately as explicitly untrusted user customization; it does not replace the fixed, application-owned system instructions. Tool availability and authorization remain server-controlled by the current session's read/write switches and per-tool allowlists. Write-tool calls create validated pending proposals; a separate server-side confirmation is required to make the Food change. A profile cannot grant tool permissions.
 - Applying a different configuration while history exists requires confirmation and retains that history for replay under the new configuration, marked by a configuration boundary. A new conversation clears the recent chat history, pending proposal, and active turn. If a saved profile is selected, reset refreshes the session snapshot from it; if it was deleted, the selection is cleared and the configured legacy model is used. A session-only model/configuration with no saved profile remains applied across reset. Profile edits/deletion do not rewrite an already-applied session snapshot before reset, and reset does not change the session's tool permissions.
 - Explicit thinking On/Off choices are offered only when Ollama reports recognizable supported choices. For a profile/session configuration, “Default” omits the request's `think` field; the legacy unprofiled path continues to use configured `OLLAMA_THINK`. Unknown or unavailable capability data does not authorize an explicit On/Off choice, which is rejected. A reported “off” may map to a model's lowest named level and is not proof that reasoning is disabled. The UI displays only thinking text actually returned by Ollama; absent text stays empty, and returned text may be incomplete rather than a complete record of internal processing.
-- The conversation keeps at most the latest 40 messages in the Django browser session; it is not a persistent conversation archive. Long-term assistant memory and model benchmarking are deferred. The project-specific model comparison remains pending, and fake-provider tests do not establish real Ollama inference quality or model availability.
-- The initial Assistant profile migration, [0001_initial.py](../backend/apps/assistant/migrations/0001_initial.py), has been created but has **not** been applied to the development database. Applying the normal project migrations is required before using the shared saved-profile table; isolated test-database migrations are not evidence that the development database was migrated.
+- Legacy conversation mode keeps at most the latest 40 messages in the Django browser session; explicit saved mode adds persistent archives as described below. Long-term assistant memory and model benchmarking are deferred. The project-specific model comparison remains pending, and fake-provider tests do not establish real Ollama inference quality or model availability.
+- The initial Assistant profile migration, [0001_initial.py](../backend/apps/assistant/migrations/0001_initial.py), has been applied to the development database according to the supplied migration result above. Check migration status separately for other databases.
 
 **Final validation evidence supplied for this milestone:** 751 full-suite tests passed; the Django check, migration-drift check, and diff check passed. Fake-provider isolated browser checks verified delayed profile deletion and superseded responses at desktop 1440×1000 and mobile 390×844, with no overflow or browser errors. Earlier fake-provider UI/profile/thinking/Food-permission checks covered widths 390, 800, and 1440. No real database was migrated or used, and no real model/provider or inference was tested. Zoom and assistive-technology testing remain unverified. Relevant test coverage includes [profile and discovery tests](../backend/apps/assistant/test_profiles_and_discovery.py), [session-isolation tests](../backend/apps/assistant/test_session_isolation.py), [agent tests](../backend/apps/assistant/test_agent.py), and [view tests](../backend/apps/assistant/test_views.py).
+
+### Approved Phase 4 Assistant-domain persistence
+
+**Experimental and incomplete.** This approved API roadmap slice is separate
+from the older background-processing phase below. The persisted implementation
+and both URL mounts exist in the working tree, but it is not complete or safe
+to rely on. Legacy session chat remains available. No native Android/Wear
+client, deployment, worker or provider SDK is included.
+
+The four independently reviewed reliability failure modes have targeted
+remediation and synthetic tests. Saved sends retain their request ID, exact
+message and version in tab-scoped session storage until success or a definitive
+terminal response; storage failure prevents a new send. Retrying an unresolved
+request after editing asks for confirmation and keeps the edits. Losing the tab
+or its storage loses this retry identity; inspect saved history before sending
+again. A provider/turn failure is flagged terminal only after the persisted turn
+is confirmed failed; the UI preserves the draft and waits for an explicit new
+send. Unconfirmed failures retain the original retry identity. Authentication
+middleware database failures occur outside Assistant's endpoint handling and
+are not mapped by this remediation. The development migration has since been
+applied as reported above, but saved Assistant/Food proposals remain
+experimental and should not be relied on while blockers remain. The migration
+result does not establish real-provider or deployment validation.
+
+- UUID conversations belong to the current configured owner's user row. Messages
+  have unique per-conversation sequence numbers and persist without the legacy
+  40-message truncation. Only the last 40 user/assistant messages enter
+  `run_assistant_turn`; boundaries and private tool/provider traces do not.
+- Persistent turn records bind a client UUID request ID to the message/version
+  digest. Successful retries return the recorded reply without inference;
+  mismatched payloads and failed/interrupted retries conflict. A new explicit
+  request ID is needed for a new attempt.
+- A **10-minute** database lease and version fence serialize turns across owner
+  sessions. Reservation commits before inference; completion reacquires a
+  conditional write lock, verifies token/version/expiry and the originating
+  session's guarded active token, permissions and configuration. Only that token
+  can be released. The fresh session's owner ID/authentication hash must still
+  match; expired/removed sessions are never recreated to authorize completion.
+  Permission/config changes, legacy reset, interruption or a
+  replacement lease discard delayed results. Expired crashed turns are marked
+  interrupted in a committed recovery transaction before retry decisions. An interruption
+  retains history and advances the version. Another session cannot clear the
+  originating session's active token; that token clears on completion or expires
+  within ten minutes. No automatic inference retry occurs.
+- Each safe-named tool attempt is committed as started/unknown before execution;
+  its outcome is fenced by the turn lease. Crash recovery and interruption mark
+  unfinished attempts interrupted/unknown. Records contain no arguments or
+  provider bodies. A validated write proposal remains started/unknown until its
+  proposal, audit link and proposed outcome commit together; proposal validation
+  is not Food execution. Failed-turn
+  accounting/lease release commits independently of session cleanup.
+- Food proposals have immutable server-validated arguments/preview, UUID, version,
+  configuration/domain digests, **24-hour** expiry, terminal status and lifecycle
+  events. Creation is not approval. Current owner/session write permission,
+  original configuration, conversation/proposal version, expiry and Food state
+  are checked under the same write transaction as confirmation. Approval,
+  `execute_food_write_tool`, terminal execution result and history commit
+  together.   A savepoint rolls back domain-validation failures, then persists approved
+  plus failed events. Database errors abort the outer transaction, leaving the
+  proposal pending and retryable. Outer rollback leaves no Food side effect or
+  committed approval. Duplicate terminal requests never run the tool again;
+  expired/rejected/failed proposals cannot be reactivated. Stale pending proposals
+  can be rejected at the current conversation version, never approved.
+- Confirmation deliberately requires all Assistant/session/Food writes on the
+  same **SQLite** database. Its database write lock serializes existing manual
+  Food writers without modifying Food services. Other backends fail closed:
+  portable confirmations require a coordinated Food-domain row-lock protocol.
+  The local-MVP domain fingerprint conservatively covers all Food rows, including
+  reference and price-selection data; unrelated Food edits can invalidate a
+  proposal. Only the hash is retained, not another copy of the Food database.
+- Explicit adoption moves only the requesting owner's current legacy session
+  history/proposal in one guarded transaction. A keyed session digest makes
+  adoption idempotent; other sessions are never scanned. A malformed/configuration-
+  stale legacy proposal blocks adoption and leaves legacy state intact. Adopted
+  legacy history is removed from that session atomically. Subsequent legacy
+  messages in the same session are **not** silently re-imported: adoption returns
+  the original archive; use saved mode to continue or leave new legacy chat
+  session-bound. A proposal gets a fresh UUID/24-hour expiry only on explicit
+  adoption; old legacy identifiers cannot execute the adopted proposal.
+- Desktop native controls use existing styling and accessible labels/statuses to
+  create/select/adopt/refresh saved conversations and inspect proposal outcomes.
+  `/assistant/?conversation=<uuid>` opens the same archive across owner sessions.
+  Permissions/configuration remain session-specific. Configure in legacy mode
+  first; saved mode disables configuration Apply and per-turn thinking overrides.
+  Saved turns respect the session profile thinking preference. The legacy
+  reasoning UI remains; persistent API/history intentionally omits thinking.
+
+#### Core mount contract and relative API
+
+Both mounts exist in the working tree. The `apps.assistant.api.urls` routes are
+mounted at `/api/v1/assistant/` with the `assistant_api` application namespace
+and at `/assistant/api/persistent/` with namespace `assistant_persistent` for
+desktop compatibility. The working-tree mount wording supersedes earlier notes
+that described the Core mount as pending or absent. Tests use [an isolated
+URLconf](../backend/apps/assistant/test_persistent_urls.py); the presence of
+these working-tree mounts is not evidence of a live migration or deployment.
+
+All routes explicitly use DRF `IsOwner`, `SessionAuthentication` and normal
+session CSRF. Success uses `data`; failures use a safe error envelope or a
+terminal proposal DTO with 409/410. No credentials, paths, raw arguments,
+customization prompts, fingerprints or provider error bodies are returned.
+
+| Relative path | Methods and payload |
+| --- | --- |
+| `conversations/` | GET: stable newest-first pages of 50, `?before=<uuid>` and `next`; POST: optional `{"title":"..."}` (100 characters) |
+| `conversations/adopt/` | POST `{"confirm":true}`: explicit requesting-session adoption |
+| `conversations/<uuid>/` | GET: summary/version, proposal previews/statuses/events |
+| `conversations/<uuid>/history/` | GET: ascending message sequence, 200 per page; `?after=<sequence>` and `next`, no history truncation |
+| `conversations/<uuid>/send/` | POST `{"message":"...","version":0,"request_id":"<uuid>"}`; returns recorded answer, current summary and proposals |
+| `conversations/<uuid>/interrupt/` | POST `{"version":0}`; fences active turn, preserves history |
+| `proposals/<uuid>/` | GET: inspect preview/status/events; lazily records expiry |
+| `proposals/<uuid>/confirm/` | POST `{"conversation_id":"<uuid>","version":1,"confirm":true}` |
+| `proposals/<uuid>/reject/` | POST `{"conversation_id":"<uuid>","version":1}` |
+| `profiles/`, `tools/` | GET: safe profile metadata (no prompt) and tool names/current session permissions; no provider calls |
+
+Proposal expiry is lazy on inspection/send/decision; turn recovery occurs on
+inspection or send, not a background scheduler.
+Expired/rejected/failed confirmations return 410/409; executed confirmation
+retries return the saved result. Version/lease/concurrency conflicts return 409,
+while other Assistant-handled database failures return 503:
+refresh before another explicit attempt. Saving history or CRUD never calls a
+provider. No conversation deletion/reset-to-empty endpoint is supplied: create
+a new conversation to preserve the old archive.
+
+**Database:** [0002](../backend/apps/assistant/migrations/0002_conversation_conversationmessage_conversationturn_and_more.py)
+adds conversations, ordered messages, fenced turns, Food proposals/events and
+safe tool execution records. It depends on `0001` and the swappable auth user.
+It was initially tested on synthetic databases. Subsequently, the supplied
+development migration results reported Assistant `0001`–`0003`, Core `0001`
+and Video `0017` applied without a database reset, with 44/44 graph nodes
+recorded and no drift. This does not establish other databases' status or
+resolve the blockers; do not rely on saved Food proposals yet.
+
+**Verification:** New [persistent tests](../backend/apps/assistant/test_conversations.py)
+use fake Ollama transport only. Earlier synthetic validation passed 152 and
+317-test suites; the most recent supplied run passed **335 synthetic tests**
+after the P1 incomplete-preview and UI stale-refresh fixes. The reliability
+remediation passed 76 focused tests and 346 Assistant/Food/Core tests. Follow-up
+crash-boundary and saved-send work passed 62 focused tests, including a simulated
+JavaScript runtime test, and 350 Assistant/Food/Core tests. Both used in-memory
+SQLite with Assistant migrations disabled; MigrationRecorder was checked for
+absence of Assistant 0002. Django check and migration-drift checks passed without
+applying migrations; tests applied other apps' migrations only to the synthetic
+database. Source/rendered-template checks cover native controls, labels and safe
+output. Those historical checks did not verify browser interaction,
+keyboard/zoom/screen-reader use, real Ollama, hardware, a development migration,
+or non-SQLite concurrency; the later development migration result is above.
 
 **Suggested deliverables:**
 
@@ -1369,7 +1666,7 @@ Do not test destructive migrations or AI write tools against the only copy of re
 
 **Acceptance criteria:** From the browser, the user can ask the local AI a constrained Food question, the AI calls a validated application tool, and the result is shown without the model accessing the database directly.
 
-The current Assistant covers a limited version of this slice using Ollama and Food tools. Automated/fake-provider validation does not verify real local-model behavior; the broader provider, audit, authentication, and conversation-persistence work above remains open.
+The current Assistant covers this limited slice using Ollama and Food tools plus the explicitly saved conversation/proposal records above. Automated/fake-provider validation does not verify real local-model behavior; broader provider abstraction, platform-wide audit and native-device authentication remain open.
 
 **Deferred:** Production queue, MCP server, PostgreSQL, cloud providers.
 
@@ -1487,7 +1784,7 @@ The current Assistant covers a limited version of this slice using Ollama and Fo
 
 ### 5D — Graphics and optional NLE integration
 
-- **Implemented, optional:** fixed `remotion.pulse` intro and `hyperframes.arcade` outro adapters, with FFmpeg normalization/final assembly; see [graphics setup](../graphics/README.md).
+- **Implemented, default off:** fixed `remotion.pulse` intro and `hyperframes.arcade` outro adapters, with FFmpeg normalization/final assembly. Experimental opt-in is not safety-certified; see [external graphics guidance](../backend/apps/video_editor/EXTERNAL_GRAPHICS.md) and [graphics setup](../graphics/README.md).
 - Keep broader Remotion overlays and HyperFrames scene-based essay compositions separate; validate their distinct roles and interoperability with FFmpeg before extending the integration or making any dependency required.
 - add reusable effect/title templates beyond the fixed optional graphics already implemented;
 - experiment with Resolve Free integration or timeline interchange, without making it mandatory.
@@ -1684,6 +1981,11 @@ This table is a summary. Important decisions should later receive individual fil
 | 0.9.0 | 2026-12-23 | Documented current centralized diagnostics code, security and operational boundaries; no tests were run for this documentation update. |
 | 1.0.0 | 2026-12-25 | Documented configured Ollama usage diagnostics, bounded derived monitoring and worker-observation semantics, and conservative severity/time retention; no tests or runtime checks were run for this documentation update. |
 | 1.1.0 | 2026-12-26 | Recorded the implemented Assistant profile/discovery/session-configuration slice, its provider and inference limits, and the accessible pinned-model choice. Final supplied validation passed 751 isolated tests plus Django, migration-drift, and diff checks; fake-provider browser validation covered profile/concurrency behavior and desktop/mobile layouts. No real database or real model/provider was used; zoom and assistive-technology checks remain unverified. Persistent conversations, memory, and benchmarking remain deferred. |
+| 1.2.0 | 2026-12-30 | Added the DRF API foundation and anonymous liveness endpoint; native authentication, domain authorization and remote deployment remain deferred. Core and Assistant tests passed, as did Django and migration-drift checks. |
+| 1.2.1 | 2026-12-30 | Implemented the approved Phase 2 single-owner browser/session gate, owner-only login, POST/CSRF logout, JSON 401/403 failures and complete route inventory. Fresh isolated validation passed 770 tests, Django checks and migration-drift checks. Preserved existing domain data and Assistant confirmation/concurrency rules without migrations. Native devices and deployment hardening remain deferred. |
+| 1.2.2 | 2026-12-30 | Added experimental Assistant-domain persistence in the working tree: conversations, fenced turns, explicit owner-session legacy adoption, durable Food proposal lifecycle and relative owner-only API plus desktop hooks. Both URL mounts now exist in the working tree and 0002 remains unapplied live. Independent review found unresolved crash-audit, database-outage/409, rollback/failure-status and stale-retry blockers, so the slice is incomplete and not safe to rely on. P1 incomplete-preview and UI stale-refresh findings were fixed in synthetic validation; the supplied run passed 335 tests. Legacy chat remains available; live migration and real providers were not used. |
+| 1.3.0 | 2026-12-30 | Added owner-only local system and Ollama monitoring snapshots with process-local caching and explicit unavailable states. Synthetic validation does not establish real Windows, hardware or provider behavior. No schema or deployment changes. |
+| 1.4.0 | 2026-12-30 | Synchronized README and project design with the source-verified `/api/v1/` route/method inventory and added [REST API v1 documentation](API.md), including owner-session/CSRF flow, idempotency limits, polling/pagination, and known Assistant/Video gaps. Supplied focused results were recorded without rerunning them; the full suite was still running, so no full-suite result is asserted. |
 
 ## 23.2 Experiments and findings
 

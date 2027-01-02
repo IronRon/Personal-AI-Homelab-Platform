@@ -5,6 +5,7 @@ from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
+from apps.core.owner_test_support import OwnerTestCase as TestCase
 
 from apps.assistant.services.agent import DEFAULT_PERMISSIONS
 from apps.assistant.views import chat_page
@@ -144,7 +145,9 @@ class AssistantChatViewTests(TestCase):
     def test_pending_write_requires_confirmation_and_executes_server_stored_action(self, mock_execute):
         session = self.client.session
         session["assistant_permissions"] = {"read_enabled": True, "write_enabled": True, "read_tools": [], "write_tools": ["create_food_item"]}
-        session["assistant_pending_food_action"] = {"proposal_id": "test-proposal", "name": "create_food_item", "arguments": {"name": "Chicken", "item_type": "ingredient", "nutrition_basis_unit": "g"}, "preview": {"name": "Chicken"}}
+        from .services.food_write_tools import validate_food_write_tool
+        arguments = {"name": "Chicken", "item_type": "ingredient", "nutrition_basis_unit": "g"}
+        session["assistant_pending_food_action"] = {"proposal_id": "test-proposal", "name": "create_food_item", "arguments": arguments, "preview": validate_food_write_tool("create_food_item", arguments)}
         session.save()
         mock_execute.return_value = {"created": "food_item", "id": 12, "name": "Chicken"}
 

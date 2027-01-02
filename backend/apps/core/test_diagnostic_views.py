@@ -25,6 +25,7 @@ class DiagnosticViewsTests(TestCase):
             DIAGNOSTICS_DIR=temp.name, DIAGNOSTICS_MAX_BYTES=1024 * 1024,
             DIAGNOSTICS_BACKUP_COUNT=0, DIAGNOSTICS_LOCK_WAIT_MS=250,
             ALLOWED_HOSTS=['testserver'], VIDEO_EDITOR_STORAGE_ROOT=temp.name,
+            HOMELAB_OWNER_USERNAME='root',
         )
         override.enable()
         self.addCleanup(override.disable)
@@ -66,7 +67,7 @@ class DiagnosticViewsTests(TestCase):
                         self.assertEqual(response.status_code, expected)
                         self.assert_private(response)
                         if expected == 302:
-                            self.assertEqual(response['Location'], reverse('admin:login'))
+                            self.assertTrue(response['Location'].startswith('/auth/login/?next='))
         # A custom backend may return an authenticated but inactive user.
         request = RequestFactory().get('/')
         request.user = self.inactive
@@ -365,12 +366,13 @@ class DiagnosticViewsTests(TestCase):
     def test_guided_link_only_for_active_superuser(self):
         url = reverse('video_guided_run', args=[self.project.pk, self.run.pk])
         target = self.urls[1]
-        for user, visible in [(None, False), (self.user, False), (self.staff, False),
-                              (self.inactive, False), (self.admin, True)]:
+        for user, visible in [(self.user, False), (self.staff, False),
+                              (self.admin, True)]:
             client = Client()
-            if user:
-                client.force_login(user)
-            response = client.get(url)
+            client.force_login(user)
+            # Link presentation remains role-sensitive within the owner boundary.
+            with override_settings(HOMELAB_OWNER_USERNAME=user.username):
+                response = client.get(url)
             self.assertEqual(response.status_code, 200)
             if visible:
                 self.assertContains(response, f'href="{target}"')

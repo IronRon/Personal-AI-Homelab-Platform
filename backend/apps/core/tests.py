@@ -15,6 +15,7 @@ from apps.food.models import FoodItem
 from apps.food.views import food_item_create
 from apps.video_editor.views import project_create
 from .views import home
+from .owner_test_support import OwnerTestCase
 
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc'
 JS_RUNTIME = shutil.which('node') or (JSC if Path(JSC).is_file() else None)
@@ -91,7 +92,7 @@ class SharedFoundationPresentationTests(SimpleTestCase):
         self.assertContains(response, 'name="csrfmiddlewaretoken"')
 
 
-class HomePageTests(TestCase):
+class HomePageTests(OwnerTestCase):
     def test_home_page_returns_200(self):
         response = self.client.get('/')
         self.assertEqual(response.status_code, 200)

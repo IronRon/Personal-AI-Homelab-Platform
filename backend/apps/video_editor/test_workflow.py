@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from django.test import TestCase, override_settings
 from django.urls import reverse
+from apps.core.owner_test_support import OwnerTestCase
 
 from apps.assistant.services.ollama import OllamaChatResponse
 from .models import (
@@ -19,7 +20,7 @@ from .services.pairing import effective_pairing, suggest_facecam_pair
 from .services.render import render_job
 
 
-class VideoPairingWorkflowTests(TestCase):
+class VideoPairingWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.project = VideoProject.objects.create(name='Pair project', facecam_sync_offset_ms=1200)
 
@@ -116,7 +117,7 @@ class VideoPairingWorkflowTests(TestCase):
                 self.assertEqual((root / asset.relative_path).read_bytes(), data)
 
 
-class EditableClipWorkflowTests(TestCase):
+class EditableClipWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.project = VideoProject.objects.create(name='Editable clips')
         self.gameplay = MediaAsset.objects.create(
@@ -158,7 +159,7 @@ class EditableClipWorkflowTests(TestCase):
         self.assertContains(detail, 'Save clip')
 
 
-class PerSourceRenderWorkflowTests(TestCase):
+class PerSourceRenderWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -284,7 +285,7 @@ class PerSourceRenderWorkflowTests(TestCase):
 
 
 
-class ChunkedDraftWorkflowTests(TestCase):
+class ChunkedDraftWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.project = VideoProject.objects.create(name='Chunked draft', target_duration_seconds=90)
         self.gameplay = MediaAsset.objects.create(

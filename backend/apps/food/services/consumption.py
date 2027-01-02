@@ -152,6 +152,29 @@ def update_quick_add_entry(
     """Replace user-entered Quick Add values without catalogue recalculation."""
     if not entry.is_quick_add:
         raise ValueError('Only Quick Add entries can be edited as user-entered estimates.')
+
+    def normalized_number(field, value):
+        if value is None or value == '':
+            return None
+        return ConsumptionEntry._meta.get_field(field).to_python(value)
+
+    nutrition_fields = ('calories', 'protein', 'carbohydrates', 'fat')
+    old_nutrition = tuple(
+        normalized_number(field, getattr(entry, field)) for field in nutrition_fields
+    )
+    new_nutrition = tuple(
+        normalized_number(field, value)
+        for field, value in zip(nutrition_fields, (calories, protein, carbohydrates, fat))
+    )
+    old_cost = (
+        normalized_number('estimated_cost', entry.estimated_cost),
+        entry.currency if entry.estimated_cost is not None else '',
+    )
+    new_cost = (
+        normalized_number('estimated_cost', estimated_cost),
+        currency if estimated_cost is not None else '',
+    )
+
     entry.source_name = source_name
     entry.quantity = quantity
     entry.unit = unit
@@ -165,12 +188,13 @@ def update_quick_add_entry(
     entry.fat = fat
     entry.estimated_cost = estimated_cost
     entry.currency = currency if estimated_cost is not None else ''
-    entry.nutrition_source = (
-        'manual estimate'
-        if any(value is not None for value in (calories, protein, carbohydrates, fat))
-        else ''
-    )
-    entry.cost_source = 'manual estimate' if estimated_cost is not None else ''
+    # Provenance belongs to each estimate category, not to the form submission.
+    if old_nutrition != new_nutrition:
+        entry.nutrition_source = (
+            'manual estimate' if any(value is not None for value in new_nutrition) else ''
+        )
+    if old_cost != new_cost:
+        entry.cost_source = 'manual estimate' if new_cost[0] is not None else ''
     entry.full_clean()
     entry.save()
     return entry

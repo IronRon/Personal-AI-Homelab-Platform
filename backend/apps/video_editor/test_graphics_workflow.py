@@ -13,6 +13,7 @@ from unittest.mock import patch
 from django.core.exceptions import ValidationError
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
+from apps.core.owner_test_support import OwnerClient as Client, OwnerTestCase
 
 from apps.assistant.services.ollama import OllamaChatResponse
 from .models import (
@@ -21,7 +22,7 @@ from .models import (
 )
 from .services.drafting import _finalize_render_proposal, parse_draft
 from .forms import RenderOptionsForm
-from .services.jobs import enqueue_draft, enqueue_render, run_next_job
+from .services.jobs import JobCancellationUnconfirmed, enqueue_draft, enqueue_render, run_next_job
 from .services.media import probe_media
 from .services.render import _normalize_graphic, _render_crossfade, render_job
 from .services.render_options import validate_graphics_options, validate_render_options
@@ -48,7 +49,8 @@ MODEL_PROPOSAL = {
 }
 
 
-class GraphicsWorkflowTests(TestCase):
+@override_settings(VIDEO_EDITOR_EXTERNAL_GRAPHICS_ENABLED=True)
+class GraphicsWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -444,8 +446,9 @@ class GraphicsWorkflowTests(TestCase):
                     side_effect=RuntimeError('synthetic renderer failure'),
                 ), patch('apps.video_editor.services.render._render_one_clip') as clip_render, \
                 patch('apps.video_editor.services.render._run') as ffmpeg_run:
-            with self.assertRaisesRegex(RuntimeError, 'synthetic renderer failure'):
+            with self.assertRaises(JobCancellationUnconfirmed) as caught:
                 render_job(failed_job.pk)
+            self.assertEqual(str(caught.exception.__cause__), 'synthetic renderer failure')
             clip_render.assert_not_called()
             ffmpeg_run.assert_not_called()
         self.assertEqual(failed_output.read_bytes(), b'previous complete output')

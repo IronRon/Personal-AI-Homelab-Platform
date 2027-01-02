@@ -115,7 +115,63 @@ The wider design document includes a provisional target structure for future app
 
 The Django control plane contains Core, Food, Assistant and a Video Editor. Video supports copied local recordings, per-gameplay facecam pairing, editable and reorderable timestamp clips, queued FFmpeg rendering with optional effects/transitions, transcription, frames and audio cues. Optional Ollama drafting supports review or explicit per-request auto-approval; guided Create performs bounded local analysis and renders only after explicit per-run authorization. A separate synthetic demo needs no model. Two additional, optional local graphics adapters render a fixed Remotion intro and HyperFrames outro; they require separate Node/browser setup and are not needed for FFmpeg-only editing. Earlier implementation-supplied results recorded on 2026-12-22 reported 304 Video tests passed, 56 focused renderer tests passed, and a passing Django system check; a 2026-12-16 Video/Assistant run reported 182 passed, 0 skipped. These historical code-level reports were not rerun for this documentation update and do not verify live footage, actual renderer output, Windows behavior, or a real Ollama/Qwen model. The guided run page polls a bounded, project-scoped status endpoint while queued/running; the legacy editor job list updates on refresh. Server-side status tests do not verify actual browser interaction; manual keyboard, screen-reader and narrow-browser checks remain unverified. Timeline playback remains deferred. See the [Video design](docs/modules/video-editor-design.md) and [graphics setup](graphics/README.md) for boundaries and verification status. Accounting, receipt imports, inventory, and other personal modules remain future work.
 
-The Assistant now provides Ollama-backed session chat, dynamically discovered installed-model names, locally shared editable profiles, and permission-gated Food tools with a separate confirmation step for writes. Model installation is not proof of loaded state or behavior, and the Assistant currently supports Ollama rather than discovering or selecting among provider types. Its configured endpoint is not restricted to loopback, so local-only use depends on trusted endpoint/network configuration. Recent chat history is session-bound; persistent conversations, long-term memory and model benchmarking remain deferred. Final isolated validation passed 751 tests plus Django, migration-drift and diff checks. Fake-provider browser checks verified delayed profile deletion and superseded responses at 1440×1000 desktop and 390×844 mobile without overflow or browser errors; earlier UI/profile/thinking/Food-permission checks covered widths 390, 800 and 1440. No real database or real Ollama/inference was used; zoom and assistive-technology testing remain unverified. See [Assistant status and design](docs/project-design.md).
+The Assistant provides Ollama-backed chat, discovered installed-model names, shared editable profiles, and permission-gated Food tools with separate write confirmation. Legacy session chat remains available and can still be used without adopting it. The saved-conversation implementation remains experimental. Reliability changes record tool attempts before execution, recover expired retries, and roll back Food confirmations on database failures. The saved UI retains an unresolved request's ID and payload for same-tab retries; its message is temporarily stored in that tab's session storage. Authentication middleware database failures and real deployments remain unverified. Previously supplied Assistant migration results are noted below; Core `0002_systemshutdownrequest` for the shutdown API is not applied to the development database, and those historical results do not establish migration status elsewhere. Model installation is not proof of loaded state or behavior; Ollama is the only provider. Its configured endpoint is not restricted to loopback, so local-only use depends on trusted endpoint/network configuration. Long-term memory and benchmarking remain deferred. Earlier profile/discovery validation reported 751 tests and fake-provider browser checks; those historical browser results do not validate the new saved-conversation controls. See [Assistant persistence and API contract](docs/project-design.md#approved-phase-4-assistant-domain-persistence).
+
+The current source also has a session-authenticated [REST API v1 inventory](docs/API.md) for Core, Food, saved Assistant conversations, and Video. It remains configured-owner browser-session access with CSRF on writes, not a dedicated native-device authentication API. Android clients are not ready for private-network use: current `ALLOWED_HOSTS` are loopback-only, `DEBUG=True`, and `DJANGO_COOKIE_SECURE` defaults to `false`; deliberate host/transport configuration, native credential/enrollment support, and live browser/server verification remain outstanding. No private-network Android readiness is claimed. Saved Assistant routes remain experimental despite prior migration results; known blockers remain. Guided Video auto-approval has preparation and consent-manifest checks but no manual draft-approval gate; source bytes can still change during inference, so it is not safe to rely on.
+
+**Video process-supervision status:** External Remotion/HyperFrames graphics are now disabled by default; `VIDEO_EDITOR_EXTERNAL_GRAPHICS_ENABLED=true` opts in experimentally and is not safety-certified. The adapter can report success without proof its browser process has shut down; missing renderer dependencies after entry can leave a persisted shutdown-unconfirmed marker on a running job. Guided FFprobe and standalone frame/audio workers bypass supervised persisted process markers; this does not describe all Video jobs. These shutdown gaps are not fixed. See [external graphics guidance](backend/apps/video_editor/EXTERNAL_GRAPHICS.md) and [Video process-supervision limits](docs/API.md#video-revisions-queues-and-approval-boundary).
+
+Earlier supplied focused results were 106 Video tests, 57 Core auth/session tests, and a clean synthetic migration probe (43/43); they were not rerun here. The isolated **pre-flag** full-suite rerun completed with 1,105 tests, 1 failure, and no skips—not a pass. The failure was a graphics synthetic test expecting `RuntimeError` rather than the shutdown-unconfirmed outcome; the earlier seven failures did not recur. After the flag change, 293 focused tests passed and independent review found no flag bypass. A later isolated full suite passed 1,166 tests with no reported skips on a byte-verified snapshot **before subsequent download changes**, not a post-download full run. Subsequent download-focused tests passed 18, and an actual FFmpeg-only synthetic app render test passed without the worker. The latest earlier isolated full suite passed 1,182 tests with no reported skips, using actual middleware but disabled Assistant migrations and test URLs. The subsequent API milestone supplied results of 268 focused tests passed/0 skipped and 1,243 full-suite tests passed/0 skipped, with clean Django and migration checks; the exact scope and test environment are in [API validation notes](docs/API.md#status-validation-evidence-and-known-limits). These results do not establish real media/provider behavior or approved graphics safety.
+
+The supplied local start attempt failed because `DJANGO_SECRET_KEY` was missing; the server is not running. No secrets were changed.
+
+### Saved Assistant conversations
+
+In `/assistant/`, use **Create saved conversation**, select an existing conversation,
+or explicitly **Save this session's legacy history**. A saved conversation can be
+opened on another authenticated owner browser using the same selection or
+`/assistant/?conversation=<uuid>`. Refresh to see other sessions' updates and Food
+proposal outcomes. Creating another conversation preserves the previous archive.
+Legacy reset still affects only legacy chat; the saved-turn interruption control
+fences an active turn without deleting history.
+
+For an unresolved saved send, retry the original request rather than submitting
+a new one. The browser stores its message, version and request ID in same-tab
+session storage across refreshes and conversation switches; storage being
+unavailable prevents a new saved send. If the draft was edited, retrying asks
+for confirmation and preserves the edits. This recovery is tab-scoped: if the
+tab or its storage is lost, inspect the saved history before sending again.
+When the server confirms the turn failed or was interrupted, the draft remains
+available for an explicit new send with a new request ID; no resend is automatic.
+
+Permissions and model/profile configuration remain **per session**, not per saved
+conversation. Configure the session in legacy mode before selecting saved chat;
+the saved-mode Apply/thinking override controls are disabled. Saved turns use the
+current session profile's thinking preference (or configured legacy default).
+Food confirmation requires current write permission and the proposal's original
+configuration, explicit owner confirmation, an unchanged conversation version,
+unexpired proposal and revalidated Food state. Proposals expire after **24 hours**.
+Terminal proposals cannot execute again. A failed proposal requires a new one;
+a response lost after success can be safely retried with the same IDs.
+
+Food confirmation currently requires the existing **single SQLite database**:
+its write lock serializes Assistant confirmation with manual Food mutations.
+A conservative hash of all Food state invalidates pending proposals even after
+unrelated Food edits. Other database backends fail closed until Food provides a
+shared locking contract. There is no worker or automatic retry/approval.
+
+Historical supplied development migration results report Assistant `0001`–`0003`,
+Core `0001`, and subsequently Video `0017` applied, all 44/44 graph nodes
+recorded, and no drift; no database reset was reported. Video `0017` was
+applied before subsequent changes. Core `0002_systemshutdownrequest` has since
+been added but was not applied to the development database; the historical
+44/44 graph result does not include it. The scratch
+`0016 → 0017 → 0016 → 0017` cycle passed, including FAILED/PREPARING cases,
+but rolling back destroys preparation and consent data. This does not establish
+migration status on another database. Both mounts exist:
+`/api/v1/assistant/` and `/assistant/api/persistent/`. The legacy Assistant chat
+remains available. Do not rely on saved Assistant/Food proposals until the
+unresolved blockers above are fixed.
 
 ## Food MVP Showcase
 
@@ -133,6 +189,92 @@ Representative Food screens using synthetic development data:
 </table>
 
 ## Development setup
+
+### Single-owner browser authentication
+
+All existing Food, Assistant and Video data is treated as belonging to one trusted
+owner. Set the nonsecret `HOMELAB_OWNER_USERNAME` in your environment (see
+[.env.example](.env.example)) to the **exact username of an existing active Django
+user**. There is no first-user selection, signup, automatic user creation, per-record
+ownership or data reassignment. Missing, unknown or disabled owner configuration
+fails closed. Do not recycle the owner username or change it to transfer data.
+
+Sign in at `/auth/login/`; `/admin/login/` uses the same owner-only form with
+Django's existing admin styling. A regular active owner can use the applications;
+admin additionally requires staff permissions, and diagnostics requires superuser
+status. For both admin and diagnostics, configure an active owner with staff and
+superuser status (Django's normal `createsuperuser` command supplies both when
+deliberately setting up a new installation). Other users, including other
+superusers, cannot access private routes. No real users were created by this change.
+
+Public endpoints are the two login pages, `GET /api/v1/health/` (static liveness
+only, not a database/worker/provider readiness check), `GET /api/v1/auth/csrf/`,
+and CSRF-protected `POST /api/v1/auth/login/`. The versioned logout route is
+owner-only `POST /api/v1/auth/logout/`. Django staticfiles may serve public UI
+assets; never place private data in static directories. No public media mount is
+configured. All other routes, including unknown/future paths and downloads,
+require the active configured owner. Browser
+requests redirect to login with a safely validated `next`; `/api/v1/`, legacy
+`/assistant/api/`, guided status and JSON/AJAX requests return a JSON error envelope
+with 401 for anonymous access and 403 for authenticated non-owner access.
+
+Sessions and normal Django CSRF protections remain enabled. Login rotates the
+session key and CSRF token; logout is a CSRF-protected POST to `/auth/logout/`
+(or Django admin logout) and clears the session. Signed-in owners can use the
+visible **Sign out** button in command navigation; a GET never logs you out.
+Assistant permissions, confirmation requirements and session-concurrency
+rules are unchanged. Private responses are no-store and must not be cached by a proxy.
+
+This is not remote-deployment hardening. `DEBUG = True` remains development-only.
+Use HTTPS and set `DJANGO_COOKIE_SECURE=true` for HTTPS deployment; the default
+false supports localhost HTTP. Configure trusted hosts, transport and host security
+deliberately; Tailscale, IP/Host headers and DEBUG never grant application access.
+Native-device credentials/enrollment/revocation are **not implemented**; see the
+[owner policy and route inventory](docs/project-design.md#single-owner-browser-authentication-phase-2).
+The [REST API v1 guide](docs/API.md) describes the login flow, exact method
+inventory, pagination and domain-specific write/retry boundaries. There is no
+login throttling or public-deployment guarantee. If the API reports
+`409 session_stale`, the expired/revoked HttpOnly session cookie must be cleared
+outside JavaScript before trying again; no API recovery endpoint exists.
+
+### Local monitoring APIs
+
+The configured signed-in owner can GET `/api/v1/system/monitoring/` and
+`/api/v1/system/ollama/`; both return a `data` envelope and no-store headers.
+Anonymous and non-owner requests retain the 401/403 API errors. These routes do
+not enable remote or native-device access.
+
+The system snapshot reports UTC `sampled_at`, per-metric `state`, `value` and
+`unit`. Windows uses native uptime, physical memory and CPU counters; Linux uses
+fixed `/proc` files. CPU utilization is a 100 ms aggregate counter delta.
+Logical CPU count and root-filesystem disk total/free use Python's OS interfaces
+(on Windows, the root of the server's current drive). macOS currently has CPU
+count and disk only. The GPU snapshot may report NVIDIA GPU-0 utilization,
+memory used/total and temperature on native Windows. The implementation resolves
+`nvidia-smi.exe` only from the native Windows system directory. GPU metrics are
+unavailable outside Windows and when the executable is missing or fails, times
+out, or returns invalid data; unsupported or failed measurements are null, not
+zero. No GPU command output or arbitrary path is queried or returned.
+
+Ollama discovery reports `installed`, `empty`, `unavailable`, `timeout` or
+`provider_error`; failed installed lists are null, not empty. `loaded` is an array
+of validated running model names returned by Ollama's `/api/ps`; it is `[]` when
+no running models are reported and `"unknown"` when running discovery fails.
+Running discovery is independent of installed-model discovery. Neither discovery
+result proves inference health or worker liveness. The existing provider uses a
+socket timeout capped at three seconds; DNS, redirects and repeated socket
+operations are not a total wall-clock deadline. The existing provider allows
+non-loopback endpoints and proxy/redirect behavior, so use a trusted local
+configuration. No inference is performed.
+
+Each endpoint keeps a separate, locked, in-process snapshot for 10 seconds after
+sampling completes, including failures; `cache.age_seconds` is monotonic age
+and `cache.ttl_seconds` is the refresh threshold. `sampled_at` is the UTC
+completion time, not the time of each individual measurement. Concurrent refreshes
+wait for the same sample; multiple Django processes have independent caches.
+Synthetic tests cover the Windows NVIDIA probe and running-model parsing; they
+do not verify real host counters, an actual Windows GPU or an Ollama
+installation. See [monitoring design](docs/project-design.md#local-system-and-ollama-monitoring-phase-3).
 
 ### Python requirements
 
@@ -164,7 +306,7 @@ python -m pip install -r requirements.txt
 
 Video now has two distinct entry points: the existing manual/review-first editor and **Create a guided video**, which runs a bounded, local analysis/draft/render pipeline. This section is a **future target-PC checklist**, not a claim that Windows, real footage, Whisper, Ollama/Qwen, or a full Create run were verified. Use a fresh Windows virtual environment, not one copied from another OS. A response from a server already bound to port 8000 is not workflow verification; check the process, database, storage, worker and model you intend to use.
 
-The guided Create action explicitly authorizes automatic approval and rendering for that run only; it does not publish or upload. Viewing the form does not start AI. After import and source decisions, the worker checks the configured local Ollama model for both `completion` and `vision` before analysis and drafting. If source roles, chronology or camera pairing are uncertain, the run pauses for your decision rather than guessing. See the [Video design](docs/modules/video-editor-design.md) for phase, sampling, recovery, storage and validation boundaries.
+The guided Create action explicitly authorizes automatic approval and rendering for that run only, without a manual draft gate; it does not publish or upload. Video upload is unimplemented and blocks Android uploads; investigation has stopped. No upload endpoint, guard, models or migration `0018` shipped, and no WSGI-only upload design was shipped. Create synchronously copies sources into a reserved preparation and binds a consent manifest before queuing. A blocked disk read can stall the request, and orphan staging or uncertain reservations need manual inspection; retry ambiguous requests with the same key and exact original inputs. Viewing the form does not start AI. After import and source decisions, the worker checks the configured local Ollama model for both `completion` and `vision` before analysis and drafting. If source roles, chronology or camera pairing are uncertain, the run pauses for your decision rather than guessing. Source bytes can still change during inference; explicit confirmation and checks do not make footage immutable. Do not rely on this workflow as safe or complete. See the [Video design](docs/modules/video-editor-design.md) and [REST API v1 limitations](docs/API.md#video-revisions-queues-and-approval-boundary) for recovery, storage and API boundaries.
 
 Implementation agents supplied a final result of 304 Video tests passed after a test-fixture fix, 56 focused renderer tests passed, and a passing Django system check. These code-level results are not Windows/model/real-footage/browser or renderer-output verification and were not rerun for this documentation change.
 
@@ -201,7 +343,7 @@ For guided Create, confirm that the selected model reports both `completion` and
 
 #### Optional Remotion / HyperFrames graphics setup
 
-The normal FFmpeg workflow does not need Node.js, npm, either graphics package, or a browser. These adapters are opt-in. If checking them on the target PC, use Node.js **22.19 or newer** (the HyperFrames minimum applies to both projects) and an already-installed Chrome/Chromium executable. The worker does not download Node or a browser. Set both variables in the same Windows account/session that will start the Video worker, using the full path to an existing executable:
+The normal FFmpeg workflow does not need Node.js, npm, either graphics package, or a browser. These adapters are disabled by default; opt-in is experimental and not safety-certified. Set `VIDEO_EDITOR_EXTERNAL_GRAPHICS_ENABLED=true` in both the Django application and Video worker environments and restart both only if accepting the [documented shutdown risks](backend/apps/video_editor/EXTERNAL_GRAPHICS.md). If checking them on the target PC, use Node.js **22.19 or newer** (the HyperFrames minimum applies to both projects) and an already-installed Chrome/Chromium executable. The worker does not download Node or a browser. Set both variables in the same Windows account/session that will start the Video worker, using the full path to an existing executable:
 
 ```powershell
 $env:REMOTION_BROWSER_PATH = 'C:\Path\To\chrome.exe'
@@ -255,7 +397,7 @@ python manage.py run_video_worker
    `-n` avoids overwriting an existing sample. For transcription/drafting, use a short owned or newly recorded sample with intelligible speech; a tone alone cannot satisfy the speech requirement.
 2. Refresh, select inbox files and import by role, in separate gameplay/facecam batches as needed. Originals are copied and hash-checked, not modified. For each gameplay source, inspect and correct the suggested facecam or select none, then save its offset: positive means the camera starts later. Filename, duration and embedded creation-time overlap are **untrusted hints**, not sync verification; file/import dates are not used. Without a saved pair, the legacy latest facecam and project-wide offset apply.
 3. Add source-second clips; edit times/title, move earlier/later, include/exclude or remove them. Optionally select predefined FFmpeg arcade intro/outro cards, the fixed Remotion intro or HyperFrames outro (after optional setup above), vivid color and clip transitions. A renderer graphic and an FFmpeg card cannot both occupy the same slot. Cards/graphics are silent; FFmpeg normalizes graphics and adds silence. A dip-to-black changes video only; a crossfade blends video and audio. Transitions require clips of at least 0.5 seconds. Refresh job status, download and play the finished MP4, check cuts and camera alignment, and verify originals remain intact. Export uses 1920×1080/30 FPS H.264/AAC and gameplay audio (or silence); facecam audio is not mixed. The output is stored under `media/video_editor/projects/<project-id>/renders/` by default.
-4. If Node/browser packages were separately installed, run a synthetic render with `remotion.pulse` as the intro and another with `hyperframes.arcade` as the outro; also check a no-graphics FFmpeg render. Confirm each finishes or displays a useful setup/render error—never treat an FFmpeg-only render as proof the graphics adapter ran. Inspect output metadata and decodability:
+4. Only if the experimental flag is enabled and its documented risks accepted, and Node/browser packages were separately installed, run a synthetic render with `remotion.pulse` as the intro and another with `hyperframes.arcade` as the outro; also check a no-graphics FFmpeg render. Confirm each finishes or displays a useful setup/render error—never treat an FFmpeg-only render as proof the graphics adapter ran or of browser shutdown. Inspect output metadata and decodability:
 
    ```powershell
    ffprobe -v error -show_entries stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels:format=duration -of json "path\to\render.mp4"
@@ -278,7 +420,7 @@ python manage.py migrate
 python manage.py runserver 127.0.0.1:8000
 ```
 
-For Assistant setup, configure `OLLAMA_BASE_URL` for the Ollama endpoint you intend to use, start that service, and open `/assistant/`. **Refresh models** queries Ollama for its installed-model list; loaded state remains unknown. The Assistant neither enforces loopback-only URLs nor bypasses proxies or refuses redirects, so a local-only setup must use a trusted local endpoint and network. The Assistant profile schema migration, [0001_initial.py](backend/apps/assistant/migrations/0001_initial.py), has been created but has not yet been applied to the development database; apply the normal migrations above before using shared saved profiles. This documentation update did not migrate the database.
+For Assistant setup, configure `OLLAMA_BASE_URL` for the Ollama endpoint you intend to use, start that service, and open `/assistant/`. **Refresh models** queries Ollama for its installed-model list; the monitoring API independently reports running names from `/api/ps` as `loaded`, or `"unknown"` if that discovery fails. The Assistant neither enforces loopback-only URLs nor bypasses proxies or refuses redirects, so a local-only setup must use a trusted local endpoint and network. The Assistant profile schema migration, [0001_initial.py](backend/apps/assistant/migrations/0001_initial.py), was applied to the development database in the supplied migration result; confirm migration status separately for any other database.
 
 ### Centralized diagnostics setup and recovery
 
@@ -290,7 +432,7 @@ After applying migrations, create an administrator from `backend` if you do not 
 python manage.py createsuperuser
 ```
 
-Start the server as above, sign in at `http://127.0.0.1:8000/admin/login/` with an active superuser account, then open `http://127.0.0.1:8000/diagnostics/`. Admin login also requires staff status; Django's `createsuperuser` supplies it. Every diagnostics page, run detail and export checks active superuser status; an unauthenticated user is redirected to admin login and an authenticated non-superuser is denied. This does **not** add authentication to ordinary Video pages. Keep the server on a trusted host and network: the current development settings have `DEBUG = True` and are not production security settings.
+Start the server as above, configure `HOMELAB_OWNER_USERNAME` to that active superuser's exact username, sign in at `http://127.0.0.1:8000/admin/login/`, then open `http://127.0.0.1:8000/diagnostics/`. Django's `createsuperuser` supplies staff and superuser status. Every diagnostics page, run detail and export requires the owner and active superuser status; anonymous browser requests redirect to `/auth/login/`, and authenticated non-owners or non-superusers are denied. Ordinary Video pages now also require the owner. Keep the server on a trusted host and network: the current development settings have `DEBUG = True` and are not production security settings.
 
 Settings are environment variables or entries in the root `.env`, loaded at startup. Set the same values for Django and every cooperating worker; restart them after changes. Choose a private local directory that resolves **outside the repository**, including after resolving symlinks. The default is `~/.personal-ai-homelab/diagnostics` under the process user's home; check that it is outside your checkout and shared by the intended processes. For example, on Windows use a private directory such as `C:\PersonalAI-Diagnostics` outside the checkout for `DIAGNOSTICS_DIR`, after arranging its access controls.
 

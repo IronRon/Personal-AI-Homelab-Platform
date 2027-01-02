@@ -7,6 +7,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.db.models.deletion import ProtectedError
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
+from apps.core.owner_test_support import OwnerTestCase
 from django.utils import timezone
 
 from .forms import (
@@ -313,7 +314,7 @@ class FoodCalculationTests(TestCase):
         self.assertFalse(totals.cost_complete)
 
 
-class CatalogueWorkflowTests(TestCase):
+class CatalogueWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.food_item = FoodItem.objects.create(
             name='Rolled Oats',
@@ -626,7 +627,7 @@ class FoodPurchaseServiceTests(TestCase):
         self.assertEqual(totals, {'EUR': Decimal('20.00'), 'GBP': Decimal('12.00')})
 
 
-class FoodCostHistoryWorkflowTests(TestCase):
+class FoodCostHistoryWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.food_item = FoodItem.objects.create(
             name='Chicken',
@@ -770,7 +771,7 @@ class FoodCostHistoryWorkflowTests(TestCase):
         self.assertContains(response, '2.50 EUR')
 
 
-class QuickAddConsumptionWorkflowTests(TestCase):
+class QuickAddConsumptionWorkflowTests(OwnerTestCase):
     def _post_data(self, **overrides):
         data = {
             'source_name': 'Family dinner',
@@ -991,7 +992,7 @@ class QuickAddConsumptionWorkflowTests(TestCase):
         self.assertFalse(ConsumptionEntry.objects.filter(pk=entry.pk).exists())
 
 
-class ConsumptionWorkflowTests(TestCase):
+class ConsumptionWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.food_item = FoodItem.objects.create(
             name='Oats',
@@ -2131,7 +2132,7 @@ class MealPrepServiceTests(TestCase):
         self.assertEqual(BatchIngredient.objects.count(), 0)
 
 
-class RecipeWorkflowTests(TestCase):
+class RecipeWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.food_item = FoodItem.objects.create(
             name='Rolled Oats',
@@ -2600,7 +2601,7 @@ class MealPrepFormTests(TestCase):
         self.assertFalse(deleted_formset.is_valid())
 
 
-class MealPrepWorkflowTests(TestCase):
+class MealPrepWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.food_item = FoodItem.objects.create(
             name='Rolled Oats',
@@ -2865,7 +2866,7 @@ class MealPrepWorkflowTests(TestCase):
         self.assertContains(response, 'Incomplete')
 
 
-class BatchConsumptionWorkflowTests(TestCase):
+class BatchConsumptionWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.food_item = FoodItem.objects.create(
             name='Meal base',

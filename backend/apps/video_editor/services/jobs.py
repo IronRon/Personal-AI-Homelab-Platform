@@ -1,11 +1,14 @@
 import json
 import os
+import sqlite3
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import timedelta
+from functools import wraps
 
-from django.db import DatabaseError, IntegrityError, OperationalError, close_old_connections, transaction
+from django.db import DatabaseError, IntegrityError, OperationalError, close_old_connections, connection, transaction
 from django.db.models import Exists, F, OuterRef
 from django.db.models.functions import Coalesce
 from django.utils import timezone
@@ -13,14 +16,17 @@ from django.utils import timezone
 from apps.core.diagnostics import diagnostic_correlation, log_event
 from apps.video_editor.models import VideoJob, VideoRun, VideoRunPhase
 from .audio_analysis import analyze_audio_job
-from .drafting import draft_job
+from .drafting import DraftAutoApprovalError, draft_job
 from .frames import extract_frames_job
 from .render import render_job
 from .render_snapshot import capture_render_snapshot, snapshot_hash
-from .render_options import validate_graphics_options, validate_render_options
+from .render_options import (
+    ExternalGraphicsDisabled, GRAPHICS_DISABLED_MESSAGE, require_graphics_options_enabled,
+    validate_graphics_options, validate_render_options,
+)
 from .transcription import transcribe_job
 from .workflow import lock_project
-from .process_runner import process_diagnostic_context
+from .process_runner import ProcessShutdownUnconfirmed, process_diagnostic_context, process_shutdown_guard
 
 LEASE_SECONDS = 120
 HEARTBEAT_SECONDS = 15
@@ -28,6 +34,7 @@ LEGACY_JOB_FAILURE_MESSAGE = (
     'This video job failed. Check local tools, model setup, source availability and storage, '
     'then queue it again. An administrator can inspect private diagnostics.'
 )
+SHUTDOWN_UNCONFIRMED_MESSAGE = 'Process shutdown is unconfirmed; operator verification is required.'
 
 
 def diagnostic_event(event_type, *, project_id=None, run_id=None, phase_id=None,
@@ -219,7 +226,9 @@ def recover_interrupted_runs(project_id=None, *, now=None, limit=20):
         phase__status__in=(VideoRunPhase.PENDING, VideoRunPhase.RUNNING),
         status__in=(VideoJob.RUNNING, VideoJob.COMPLETED, VideoJob.FAILED),
         lease_expires_at__lte=now,
-    ).exclude(worker_token='').order_by('lease_expires_at', 'pk')
+    ).exclude(worker_token='').exclude(
+        error_message=SHUTDOWN_UNCONFIRMED_MESSAGE,
+    ).order_by('lease_expires_at', 'pk')
     if project_id is not None:
         candidates = candidates.filter(project_id=project_id)
     recovered = []
@@ -235,6 +244,10 @@ class QueueConflict(Exception):
 
 class JobCancellationAcknowledged(Exception):
     """Handler has stopped all owned work and cleaned up before raising this."""
+
+
+class JobCancellationUnconfirmed(RuntimeError):
+    """Handler unwound, but external child shutdown still needs verification."""
 
 
 def request_job_cancellation(project_id, job_id):
@@ -263,6 +276,22 @@ def request_job_cancellation(project_id, job_id):
     if requested:
         _job_event('job.cancellation_requested', project_id, job_id)
     return jobs.values_list('status', flat=True).first()
+
+
+def cancel_queued_standalone_job(project_id, job_id):
+    """Cancel only an unclaimed standalone job; never request running cancellation."""
+    candidates = VideoJob.objects.filter(
+        project_id=project_id, pk=job_id, phase__isnull=True,
+    ).exclude(job_type=VideoJob.AUTO_RUN)
+    now = timezone.now()
+    if candidates.filter(status=VideoJob.QUEUED).update(
+        status=VideoJob.CANCELLED, cancel_requested_at=now, completed_at=now,
+        message='Cancelled before starting.',
+    ):
+        _job_event('job.cancellation_requested', project_id, job_id)
+        _job_event('job.cancelled', project_id, job_id)
+        return VideoJob.CANCELLED
+    return candidates.values_list('status', flat=True).first()
 
 
 def cancellation_requested(job_id):
@@ -451,6 +480,7 @@ def _queue_error(exc):
 
 
 def enqueue_render(project, options=None, graphics=None):
+    require_graphics_options_enabled(graphics)
     try:
         with transaction.atomic():
             lock_project(project.pk)
@@ -490,6 +520,7 @@ def enqueue_draft(
 ):
     render_options = validate_render_options(render_options)
     graphics_options = validate_graphics_options(graphics_options)
+    require_graphics_options_enabled(graphics_options)
     if any(
         graphics_options[slot] is not None and render_options[slot] != 'none'
         for slot in ('intro', 'outro')
@@ -497,7 +528,7 @@ def enqueue_draft(
         raise ValueError('Choose one graphics source per intro/outro slot.')
     try:
         with transaction.atomic():
-            return _queued(VideoJob.objects.create(
+            job = VideoJob(
                 project=asset.project, asset=asset, job_type=VideoJob.DRAFT,
                 include_vision=include_vision, include_graphics=include_graphics,
                 auto_approve=auto_approve,
@@ -509,6 +540,21 @@ def enqueue_draft(
                     )
                     for slot, item in graphics_options.items()
                 },
+            )
+            if auto_approve:
+                from .drafting import _auto_fence, _auto_manifest
+                if include_vision:
+                    raise DraftAutoApprovalError('vision')
+                if connection.vendor != 'sqlite':
+                    raise DraftAutoApprovalError('backend')
+                _auto_fence(asset.project_id)
+                job.consent_manifest = _auto_manifest(job)
+            return _queued(VideoJob.objects.create(
+                project=job.project, asset=job.asset, job_type=job.job_type,
+                include_vision=job.include_vision, include_graphics=job.include_graphics,
+                auto_approve=job.auto_approve, draft_render_options=job.draft_render_options,
+                draft_graphics_options=job.draft_graphics_options,
+                consent_manifest=job.consent_manifest,
             ))
     except (IntegrityError, OperationalError) as exc:
         raise _queue_error(exc) from exc
@@ -552,8 +598,80 @@ def run_next_job():
             VideoJob.objects.filter(pk=job.pk, worker_token=token).update(lease_expires_at=timezone.now())
 
 
+def _finish_failed_standalone(job_id, token, message, safe_error):
+    """Retry only SQLite contention, always outside the failed transaction.
+
+    Persistent failure propagates: no terminal outcome is claimed or lease taken.
+    """
+    for attempt in range(3):
+        try:
+            return _finish_failed_standalone_once(job_id, token, message, safe_error)
+        except OperationalError as exc:
+            cause = exc.__cause__
+            code = getattr(cause, 'sqlite_errorcode', None)
+            busy = isinstance(cause, sqlite3.Error) and type(code) is int and (code & 255) in (
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+            )
+            if not busy or attempt == 2:
+                raise
+            diagnostic_event(
+                'job.terminalization_retry', job_id=job_id, fields={'attempt': attempt + 1},
+                exception=exc, severity='WARNING',
+            )
+            time.sleep(0.05 * (attempt + 1))
+
+
+def _finish_failed_standalone_once(job_id, token, message, safe_error):
+    """After handler cleanup, serialize cancellation against failure publication."""
+    with transaction.atomic():
+        owned = VideoJob.objects.filter(
+            pk=job_id, phase__isnull=True, worker_token=token, status=VideoJob.RUNNING,
+        )
+        if not owned.update(status=F('status')):
+            return None  # Never take over another worker or reopen a terminal job.
+        if owned.filter(cancel_requested_at__isnull=False).update(
+            status=VideoJob.CANCELLED, completed_at=timezone.now(), message='Cancelled.',
+            error_message='The handler failed while cancellation was requested. Inspect private diagnostics.',
+        ):
+            return VideoJob.CANCELLED
+        if owned.filter(cancel_requested_at__isnull=True).update(
+            status=VideoJob.FAILED, completed_at=timezone.now(), message=message, error_message=safe_error,
+        ):
+            return VideoJob.FAILED
+        return None
+
+
+def _with_claimed_process_guard(handler):
+    @wraps(handler)
+    def guarded(job, token):
+        def pending():
+            with transaction.atomic(durable=True):
+                if not VideoJob.objects.filter(pk=job.pk, worker_token=token, status=VideoJob.RUNNING).update(
+                    error_message=SHUTDOWN_UNCONFIRMED_MESSAGE,
+                ):
+                    raise RuntimeError('Worker ownership changed before process launch.')
+
+        def confirmed():
+            VideoJob.objects.filter(
+                pk=job.pk, worker_token=token, status=VideoJob.RUNNING,
+                error_message=SHUTDOWN_UNCONFIRMED_MESSAGE,
+            ).update(error_message='')
+
+        with process_shutdown_guard(pending, confirmed):
+            return handler(job, token)
+    return guarded
+
+
+@_with_claimed_process_guard
 def _execute_claimed_job(job, token):
     job_id = job.pk
+
+    def unconfirmed(exc):
+        VideoJob.objects.filter(pk=job_id, worker_token=token, status=VideoJob.RUNNING).update(
+            message=SHUTDOWN_UNCONFIRMED_MESSAGE, error_message=SHUTDOWN_UNCONFIRMED_MESSAGE,
+        )
+        diagnostic_event('process.failed', **_job_ids(job), fields={'outcome': 'blocked'},
+                         exception=exc, severity='ERROR')
 
     try:
         if job.job_type == VideoJob.AUTO_RUN or (
@@ -570,9 +688,15 @@ def _execute_claimed_job(job, token):
         elif job.job_type == VideoJob.ANALYZE_AUDIO:
             analyze_audio_job(job_id)
         elif job.job_type == VideoJob.DRAFT:
-            draft_job(job_id)
+            draft_job(job_id, worker_token=token)
         else:
             raise RuntimeError(f'Unsupported video job type: {job.job_type}')
+    except (JobCancellationUnconfirmed, ProcessShutdownUnconfirmed) as exc:
+        # Unwinding Python alone cannot acknowledge unsupervised child shutdown.
+        # Keep cancellation pending; do not free its active slot or mark success.
+        # Use an existing central event, with an explicitly nonterminal outcome;
+        # the former unregistered event name was silently discarded by Core.
+        unconfirmed(exc)
     except JobCancellationAcknowledged:
         # This is legal only after the handler has stopped its own work.
         updated = VideoJob.objects.filter(
@@ -590,6 +714,15 @@ def _execute_claimed_job(job, token):
         else:
             diagnostic_event('job.cancelled', **_job_ids(job))
     except Exception as exc:
+        # A staging/cleanup exception can mask the original shutdown outcome.
+        # The committed pre-launch marker is authoritative until supervision
+        # proves shutdown, even when the Python exception has changed.
+        if VideoJob.objects.filter(
+            pk=job_id, worker_token=token, status=VideoJob.RUNNING,
+            error_message=SHUTDOWN_UNCONFIRMED_MESSAGE,
+        ).exists():
+            unconfirmed(exc)
+            return True
         message = {
             VideoJob.TRANSCRIBE: 'Transcription failed.',
             VideoJob.EXTRACT_FRAMES: 'Frame extraction failed.',
@@ -597,13 +730,37 @@ def _execute_claimed_job(job, token):
             VideoJob.DRAFT: 'Ollama draft failed.',
             VideoJob.RENDER: 'Render failed.',
         }.get(job.job_type, 'Video job failed.')
+        if job.phase_id is None:
+            # The handler has unwound; retain its actual exception in diagnostics
+            # even when cancellation, a terminal transition or ownership loss wins.
+            diagnostic_event('job.handler_failed', **_job_ids(job), exception=exc, severity='ERROR')
+            try:
+                state = _finish_failed_standalone(
+                    job_id, token, message,
+                    (GRAPHICS_DISABLED_MESSAGE if isinstance(exc, ExternalGraphicsDisabled) else
+                     exc.public_message if isinstance(exc, DraftAutoApprovalError) else LEGACY_JOB_FAILURE_MESSAGE),
+                )
+            except DatabaseError as database_failure:
+                diagnostic_event(
+                    'job.terminalization_failed', **_job_ids(job),
+                    fields={'outcome': 'unresolved'}, exception=database_failure, severity='ERROR',
+                )
+                raise
+            if state == VideoJob.CANCELLED:
+                diagnostic_event('job.cancelled', **_job_ids(job))
+            elif state == VideoJob.FAILED:
+                diagnostic_event('job.failed', **_job_ids(job), exception=exc, severity='ERROR')
+            return True
         updated = VideoJob.objects.filter(
             pk=job_id, worker_token=token, status=VideoJob.RUNNING, cancel_requested_at__isnull=True,
         ).update(
             status=VideoJob.FAILED, message=message,
             error_message=(
                 'Automated run failed. Inspect the run status and retry after correcting setup or inputs.'
-                if job.phase_id else LEGACY_JOB_FAILURE_MESSAGE
+                if job.phase_id else (
+                    exc.public_message if isinstance(exc, DraftAutoApprovalError)
+                    else LEGACY_JOB_FAILURE_MESSAGE
+                )
             ), completed_at=timezone.now(),
         )
         if updated:

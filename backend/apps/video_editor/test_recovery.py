@@ -14,6 +14,8 @@ from django.core.exceptions import ValidationError
 from django.db import IntegrityError, close_old_connections
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone as django_timezone
+from apps.core.owner_test_support import OwnerTestCase
 
 from apps.assistant.services.ollama import OllamaChatResponse
 from .models import AudioAnalysis, AudioCue, MediaAsset, Transcript, TranscriptSegment, VideoClip, VideoJob, VideoPairing, VideoProject
@@ -24,7 +26,7 @@ from .services.pairing import suggest_facecam_pair
 from .services.render import render_job
 
 
-class RecoveryTests(TestCase):
+class RecoveryTests(OwnerTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -132,6 +134,10 @@ class RecoveryTests(TestCase):
         )
         VideoJob.objects.create(project=self.project, job_type=VideoJob.RENDER, status=VideoJob.RUNNING)
         job = enqueue_draft(self.game, auto_approve=True)
+        VideoJob.objects.filter(pk=job.pk).update(
+            status=VideoJob.RUNNING, worker_token='a' * 32, started_at=django_timezone.now(),
+            lease_expires_at=django_timezone.now() + timedelta(minutes=5),
+        )
         with patch('apps.video_editor.services.drafting.OllamaService') as service:
             service.return_value.get_model_capabilities.return_value = frozenset({'completion'})
             service.return_value.chat_messages.return_value = OllamaChatResponse(content=json.dumps({
@@ -141,7 +147,7 @@ class RecoveryTests(TestCase):
                 }],
             }))
             with self.assertRaises(QueueConflict):
-                draft_job(job.pk)
+                draft_job(job.pk, worker_token='a' * 32)
         self.assertFalse(self.project.clips.exists())
         self.assertFalse(hasattr(job, 'draft'))
 

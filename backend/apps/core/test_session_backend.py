@@ -14,6 +14,7 @@ from datetime import timedelta
 from apps.food.models import FoodItem
 
 from .session_backend import NOTICE_COOKIE, NOTICE_TEXT, SessionConflict, SessionMiddleware, SessionStore
+from .owner_test_support import OwnerClient
 
 
 class SharedSessionTests(TransactionTestCase):
@@ -126,7 +127,7 @@ class SharedSessionTests(TransactionTestCase):
 
     @override_settings(MESSAGE_STORAGE="django.contrib.messages.storage.session.SessionStorage")
     def test_food_write_response_merges_an_independent_session_change(self):
-        client = Client()
+        client = OwnerClient()
         session = client.session
         session["assistant_chat_messages"] = ["old"]
         session.save()
@@ -192,7 +193,7 @@ class SharedSessionTests(TransactionTestCase):
 
     @override_settings(MESSAGE_STORAGE="django.contrib.messages.storage.session.SessionStorage")
     def test_committed_food_redirect_surfaces_warning_on_landing_page(self):
-        client = Client()
+        client = OwnerClient()
         session = client.session
         session["assistant_chat_messages"] = ["retained"]
         session.save()
@@ -222,7 +223,8 @@ class SharedSessionTests(TransactionTestCase):
         self.assertNotContains(client.get(response["Location"]), '<div role="alert" class="warning" style="margin:1rem">')
 
     def test_late_rotated_redirect_warns_without_overwriting_new_login(self):
-        initial = SessionStore()
+        client = OwnerClient()
+        initial = client.session
         initial["assistant_chat_messages"] = ["kept"]
         initial.save()
         request = RequestFactory().post("/", HTTP_COOKIE=f"{settings.SESSION_COOKIE_NAME}={initial.session_key}")
@@ -235,7 +237,6 @@ class SharedSessionTests(TransactionTestCase):
         response = middleware.process_response(request, HttpResponse(status=302, headers={"Location": reverse("food_today")}))
         self.assertEqual(response.status_code, 302)
         self.assertNotIn(settings.SESSION_COOKIE_NAME, response.cookies)
-        client = Client()
         client.cookies[settings.SESSION_COOKIE_NAME] = rotated.session_key
         client.cookies[NOTICE_COOKIE] = response.cookies[NOTICE_COOKIE].value
         landing = client.get(response["Location"])
@@ -285,7 +286,7 @@ class SharedSessionTests(TransactionTestCase):
         self.assertEqual(response["X-Session-Update-Discarded"], "concurrent-update")
         self.assertNotIn(settings.SESSION_COOKIE_NAME, response.cookies)
         self.assertTrue(response.cookies[NOTICE_COOKIE]["httponly"])
-        page = Client().get(reverse("assistant_chat"))
+        page = OwnerClient().get(reverse("assistant_chat"))
         self.assertContains(page, 'id="session-save-warning"')
         self.assertContains(page, "response.headers.get('X-Session-Update-Discarded')")
         self.assertContains(page, 'aria-live="assertive"')

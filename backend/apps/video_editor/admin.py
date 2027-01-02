@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import MediaAsset, VideoClip, VideoJob, VideoProject
+from .models import MediaAsset, VideoClip, VideoCreatePreparation, VideoJob, VideoProject
 
 
 class MediaAssetInline(admin.TabularInline):
@@ -25,3 +25,20 @@ class VideoClipAdmin(admin.ModelAdmin):
 class VideoJobAdmin(admin.ModelAdmin):
     list_display = ('id', 'project', 'job_type', 'status', 'progress', 'created_at')
     list_filter = ('status', 'job_type')
+
+
+@admin.register(VideoCreatePreparation)
+class VideoCreatePreparationAdmin(admin.ModelAdmin):
+    list_display = ('id', 'project', 'status', 'run', 'created_at')
+    list_filter = ('status',)
+    fields = ('id', 'project', 'idempotency_key', 'status', 'run', 'created_at', 'lock_device', 'lock_inode')
+    readonly_fields = fields
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False

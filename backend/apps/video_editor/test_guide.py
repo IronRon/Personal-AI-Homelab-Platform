@@ -8,9 +8,10 @@ from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 
 from .models import VideoProject
+from apps.core.owner_test_support import OwnerTestCase as TestCase
 
 
-class VideoGuideTests(SimpleTestCase):
+class VideoGuideTests(TestCase):
     def test_guide_is_standalone_and_does_not_run_project_or_media_work(self):
         project_manager = VideoProject.objects
         with (
@@ -85,7 +86,16 @@ class VideoGuideTests(SimpleTestCase):
         response = self.client.get(reverse('video_how_it_works'))
         html = response.content.decode()
 
-        self.assertNotRegex(html, re.compile(r'<(form|input|video)\b', re.IGNORECASE))
+        main_regions = re.findall(
+            r'<main\b(?=[^>]*\bid="main-content")[^>]*>.*?</main\s*>',
+            html,
+            re.IGNORECASE | re.DOTALL,
+        )
+        self.assertEqual(len(main_regions), 1)
+        guide_content = main_regions[0]
+        self.assertIn('<div class="video-guide">', guide_content)
+        self.assertIn('<footer class="guide-footer">', guide_content)
+        self.assertNotRegex(guide_content, re.compile(r'<(form|input|video)\b', re.IGNORECASE))
         self.assertContains(response, '<nav class="guide-nav" aria-label="How the Video Editor Works">', html=False)
         self.assertContains(response, 'href="#big-picture"', html=False)
         self.assertContains(response, 'href="#boundaries"', html=False)

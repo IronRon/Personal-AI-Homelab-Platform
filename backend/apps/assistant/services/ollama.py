@@ -332,6 +332,31 @@ class OllamaService:
             result.append(name)
         return result
 
+    def list_running_models(self) -> list[str]:
+        """Return running names only; unsupported/unavailable discovery raises."""
+        data = self._request_json("/api/ps", None, {})
+        if not isinstance(data, dict) or set(data) != {"models"}:
+            raise OllamaResponseError("Ollama returned an invalid running model list.")
+        models = data["models"]
+        if not isinstance(models, list) or len(models) > MAX_DISCOVERED_MODELS:
+            raise OllamaResponseError("Ollama returned an invalid running model list.")
+        result = []
+        seen = set()
+        for item in models:
+            name = item.get("name") if isinstance(item, dict) else None
+            if (
+                not isinstance(name, str)
+                or not _MODEL_NAME.fullmatch(name)
+                # Namespaced tags are valid; filesystem traversal/drive paths are not.
+                or any(part in (".", "..") for part in name.split("/"))
+                or re.match(r"[A-Za-z]:/", name)
+                or name in seen
+            ):
+                raise OllamaResponseError("Ollama returned an invalid running model list.")
+            seen.add(name)
+            result.append(name)
+        return result
+
     def get_thinking_choices(self):
         """Return supported explicit choices, conservatively interpreting /api/show."""
         data = self._request_json("/api/show", {"model": self.model}, {})

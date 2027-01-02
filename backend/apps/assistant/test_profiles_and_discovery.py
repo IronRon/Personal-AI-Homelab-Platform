@@ -7,6 +7,9 @@ from urllib.error import URLError
 from django.conf import settings
 from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
+from apps.core.owner_test_support import (
+    OwnerClient as Client, OwnerTestCase, OwnerTransactionTestCase,
+)
 
 from .models import AssistantProfile
 from .services.agent import SYSTEM_INSTRUCTIONS, run_assistant_turn
@@ -98,7 +101,7 @@ class DiscoveryTests(SimpleTestCase):
 
 
 @override_settings(OLLAMA_MODEL="legacy")
-class ProfileWorkflowTests(TestCase):
+class ProfileWorkflowTests(OwnerTestCase):
     def setUp(self):
         self.values = {
             "name": "Writer", "description": "test", "prompt": "Be concise.",
@@ -365,7 +368,7 @@ class ProfileWorkflowTests(TestCase):
 
 
 @override_settings(OLLAMA_MODEL="legacy")
-class ProfileConcurrencyTests(TransactionTestCase):
+class ProfileConcurrencyTests(OwnerTransactionTestCase):
     @patch("apps.assistant.views.OllamaService.list_installed_models", return_value=["alpha"])
     def test_apply_during_inference_rejects_late_proposal(self, discover):
         profile = AssistantProfile.objects.create(
@@ -390,7 +393,7 @@ class ProfileConcurrencyTests(TransactionTestCase):
             }}
 
         def run():
-            client = Client()
+            client = Client(authenticate=False)
             client.cookies[settings.SESSION_COOKIE_NAME] = cookie
             responses.append(client.post(
                 reverse("assistant_chat_api"), json.dumps({"message": "hello"}),

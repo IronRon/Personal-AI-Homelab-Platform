@@ -246,7 +246,8 @@ def render_run_snapshot(snapshot, *, run_id, attempt, cancel_check=None, finaliz
         raise JobCancellationAcknowledged() from exc
 
 
-def render_video_run(run, job, *, snapshot_adapter, attempt):
+def render_video_run(run, job, *, snapshot_adapter, attempt, validate_consent_locked=None,
+                     validate_consent_unlocked=None):
     """Persisted render-phase entry point, with no request/model-supplied paths.
 
     snapshot_adapter(fresh_persisted_run) -> RunRenderSnapshot must validate and
@@ -267,6 +268,10 @@ def render_video_run(run, job, *, snapshot_adapter, attempt):
         raise ValueError('Expected persisted VideoRun and VideoJob records.')
     persisted = VideoRun.objects.get(pk=run.pk)
     owned_job = VideoJob.objects.select_related('phase').get(pk=job.pk)
+    if persisted.auto_authorized and (
+        not callable(validate_consent_locked) or not callable(validate_consent_unlocked)
+    ):
+        raise ValueError('Automatic run rendering requires both consent and source rechecks.')
     if (persisted.project_id != owned_job.project_id
             or owned_job.job_type != VideoJob.RENDER
             or not owned_job.phase_id or owned_job.phase.run_id != persisted.pk):
@@ -294,8 +299,12 @@ def render_video_run(run, job, *, snapshot_adapter, attempt):
                     or phase.run_id != current.pk or current.project_id != owned_job.project_id
                     or current_job.phase_id != phase.pk or current_job.job_type != VideoJob.RENDER):
                 raise RuntimeError('Run or phase changed during rendering; artifact was not published.')
+            if validate_consent_locked is not None:
+                validate_consent_locked(current)
 
         def publish(staged, output, result):
+            if validate_consent_unlocked is not None:
+                validate_consent_unlocked()
             _finalize_job_output(
                 owned_job.pk, staged, output, validate_locked=validate_locked,
                 message='Run video exported successfully.',

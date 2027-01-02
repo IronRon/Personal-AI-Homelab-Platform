@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from unittest import skipUnless
+from uuid import uuid4
 
 from django.db import connection
 from django.db.models.query import QuerySet
@@ -101,7 +102,8 @@ class AutomatedRunTests(TestCase):
         auto.check_cancelled(cancel_check)
         output.write_bytes(b'\xff\xd8synthetic-jpeg')
 
-    def render(self, run, job, *, snapshot_adapter, attempt):
+    def render(self, run, job, *, snapshot_adapter, attempt, validate_consent_locked=None,
+               validate_consent_unlocked=None):
         # TestCase adds its own transactions; dispatch must add none here.
         self.assertEqual(len(connection.atomic_blocks), self.atomic_depth)
         snapshot = snapshot_adapter(run)
@@ -282,11 +284,19 @@ class AutomatedRunTests(TestCase):
         self.assertEqual(self.fresh(run).status, VideoRun.AWAITING_DECISION)
 
     def test_no_audio_visual_evidence_can_complete_without_mutating_editor(self):
-        run = self.prepared()
-        asset = self.project.assets.get()
+        name = self.source()
+        managed = self.root / 'managed-synthetic.mp4'
+        managed.write_bytes((self.inbox / name).read_bytes())
+        asset = MediaAsset.objects.create(
+            project=self.project, role=MediaAsset.GAMEPLAY, original_filename=name,
+            relative_path=managed.relative_to(self.root).as_posix(),
+            sha256=hashlib.sha256(managed.read_bytes()).hexdigest(),
+            file_size_bytes=managed.stat().st_size, **self.metadata(managed),
+        )
         clip = VideoClip.objects.create(
             project=self.project, gameplay_asset=asset, start_seconds=1, end_seconds=2,
         )
+        run = self.prepared([name])
         old = self.root / 'old.mp4'
         old.write_bytes(b'previous export')
         with patch.object(auto, 'transcribe_recording') as speech, patch.object(auto, 'analyze_recording') as audio:
@@ -308,6 +318,23 @@ class AutomatedRunTests(TestCase):
         self.assertNotIn('outputs', status)
         output = run.phases.get(name='render').jobs.get(job_type=VideoJob.RENDER)
         self.assertTrue((self.root / output.output_relative_path).is_file())
+
+    def test_project_change_during_inference_does_not_publish_plan_or_render(self):
+        run = self.create()
+        self.work(4)  # import, sources, preflight, analysis
+        self.assertEqual(self.fresh(run).status, VideoRun.RUNNING)
+        original = FakeVision.chat_messages
+
+        def mutate(provider, *args, **kwargs):
+            VideoProject.objects.filter(pk=self.project.pk).update(target_duration_seconds=99)
+            return original(provider, *args, **kwargs)
+
+        with patch.object(FakeVision, 'chat_messages', autospec=True, side_effect=mutate):
+            self.work()
+        self.assertEqual(self.fresh(run).status, VideoRun.AWAITING_DECISION)
+        self.assertIn('changed after Create', run.safe_error)
+        self.assertEqual(run.clip_snapshot, [])
+        self.assertFalse(run.phases.get(name='render').jobs.exists())
 
     def test_silent_audio_still_transcribes_retains_quiet_cues_and_warns(self):
         self.audio = 'aac'
@@ -532,10 +559,10 @@ class AutomatedRunTests(TestCase):
         first, second = self.source(), self.source('gameplay-second.mp4', b'second')
         original = auto._import_claimed
 
-        def fail(run, job, name, role, check):
+        def fail(run, job, name, role, check, selected, entry):
             if name == second:
                 raise RuntimeError('synthetic import failure')
-            return original(run, job, name, role, check)
+            return original(run, job, name, role, check, selected, entry)
 
         run = self.create([first, second])
         with patch.object(auto, '_import_claimed', side_effect=fail):
@@ -753,7 +780,7 @@ class AutomatedRunTests(TestCase):
             self.until_idle(run)
         importer.assert_not_called()
         self.assertEqual(run.status, VideoRun.AWAITING_DECISION)
-        self.assertIn('different footage', run.safe_error)
+        self.assertIn('differs from the managed source', run.safe_error)
         self.assertEqual(self.project.assets.count(), 1)
         self.assertEqual(managed.read_bytes(), original)
         self.assertEqual(output.read_bytes(), before)
@@ -768,9 +795,8 @@ class AutomatedRunTests(TestCase):
         self.assertEqual(rerun.input_snapshot, source.input_snapshot)
         managed = self.root / asset.relative_path
         managed.write_bytes(b'changed managed source')
-        invalid = self.create([asset.original_filename], key='tampered-managed')
-        self.until_idle(invalid)
-        self.assertIn('recorded hash', invalid.safe_error)
+        with self.assertRaises(auto.AutoRunError):
+            self.create([asset.original_filename], key='tampered-managed')
         self.assertEqual(managed.read_bytes(), b'changed managed source')
         self.assertEqual(self.project.assets.count(), 1)
 
@@ -1205,11 +1231,14 @@ class AutomatedRunTests(TestCase):
         for index in range(48):
             assets.append(MediaAsset.objects.create(
                 project=self.project, role=MediaAsset.GAMEPLAY if index < 24 else MediaAsset.FACECAM,
-                original_filename='x' * 240 + f'-{index}.mp4', relative_path=f'not-read-{index}',
+                original_filename=f'synthetic-source-{index}.mp4',
+                relative_path=f'decision-evidence-{uuid4().hex}-{index}.mp4',
                 sha256=f'{index + 1:064x}', duration_seconds=self.duration,
                 recording_created_at=self.created, video_codec='h264',
             ))
         assets = list(self.project.assets.order_by('pk'))
+        for asset in assets:
+            self.source(asset.original_filename, b'synthetic decision fixture')
         run = self.create([asset.original_filename for asset in assets])
         run.input_snapshot = [auto._captured(asset) for asset in assets]
         _, proposal, _ = auto._source_proposal(run)
@@ -1230,8 +1259,12 @@ class AutomatedRunTests(TestCase):
 
     def test_role_details_fit_bounded_json_with_maximum_unicode_display_names(self):
         names = ['💠' * 240 + f'{index}.mp4' for index in range(48)]
-        run = self.create(names)
-        self.work()  # Ambiguous roles pause before any filename is opened.
+        # Historical DB-only decision DTOs may contain names too long for the
+        # host filesystem; no source access is needed to display them.
+        run = VideoRun.objects.create(project=self.project, idempotency_key='legacy-display',
+                                      request={'filenames': names, 'roles': {}},
+                                      auto_authorized=True, decision={'kind': 'roles'})
+        self.assertTrue(jobs.transition_run(self.project.pk, run.pk, run.revision, VideoRun.AWAITING_DECISION))
         with self.no_media_work():
             details = auto.get_run_decision_details(self.project.pk, run.pk)
         self.assertEqual(details['filenames'], names)

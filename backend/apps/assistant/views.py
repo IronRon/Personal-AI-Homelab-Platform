@@ -1,5 +1,6 @@
 import json
 import hashlib
+import logging
 import time
 import uuid
 
@@ -11,11 +12,14 @@ from django.shortcuts import render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_POST
 
-from apps.core.session_backend import SessionConflict, SessionUnavailable
+from apps.core.session_backend import SessionConflict, SessionUnavailable, _sqlite_busy
 from apps.food.models import ConsumptionEntry, FoodItem, MealPrepBatch, Recipe, RecipeIngredient
 
 from .services.agent import DEFAULT_PERMISSIONS, READ_TOOL_NAMES, run_assistant_turn
-from .services.food_write_tools import FOOD_WRITE_TOOL_NAMES, execute_food_write_tool
+from .services.food_write_tools import (
+    FOOD_WRITE_TOOL_NAMES, FoodPreviewConflict, execute_food_write_tool,
+    require_reviewed_food_preview,
+)
 from .forms import AssistantProfileForm, MODEL_NAME
 from .models import AssistantProfile
 from .services.ollama import (
@@ -33,6 +37,7 @@ SETTINGS_SESSION_KEY = "assistant_permissions"
 PENDING_ACTION_SESSION_KEY = "assistant_pending_food_action"
 ACTIVE_TURN_KEY = "assistant_active_turn"
 CONFIGURATION_KEY = "assistant_configuration"
+logger = logging.getLogger(__name__)
 
 
 def _unique_pairs(pairs):
@@ -247,6 +252,15 @@ def _conflict(request, message="The conversation changed. Refresh and try again.
     return JsonResponse({"error": message}, status=409)
 
 
+def _database_failure(request, exc):
+    if _sqlite_busy(exc):
+        return _conflict(request)
+    request.session.modified = False
+    request.session._skip_response_save = True
+    logger.warning("Assistant database operation failed.")
+    return JsonResponse({"error": "Database unavailable."}, status=503)
+
+
 def _save(request):
     request.session.guarded_save()
 
@@ -408,6 +422,8 @@ def chat_api(request):
         return _turn_error(
             request, token, "Ollama returned an unexpected response. Check that the model is available.", 502,
         )
+    except DatabaseError as exc:
+        return _database_failure(request, exc)
     except ValueError as exc:
         return _turn_error(request, token, str(exc), 400)
 
@@ -550,17 +566,24 @@ def confirm_food_action(request):
         with transaction.atomic(using=DEFAULT_DB_ALIAS):
             request.session.pop(PENDING_ACTION_SESSION_KEY, None)
             _save(request)
+            require_reviewed_food_preview(name, pending.get("arguments", {}), pending.get("preview"))
             result = execute_food_write_tool(name, pending.get("arguments", {}))
             messages = list(request.session.get(SESSION_MESSAGES_KEY, []))
             messages.append({"role": "assistant", "content": f"Confirmed and completed: {result.get('name') or result.get('food') or result.get('created')} (ID {result.get('id')}).", "thinking": "", "tools_used": [name]})
             request.session[SESSION_MESSAGES_KEY] = messages[-MAX_HISTORY_MESSAGES:]
             _save(request)
+    except FoodPreviewConflict as exc:
+        request.session.modified = False
+        request.session._skip_response_save = True
+        return JsonResponse({"error": str(exc), "pending_action": pending}, status=409)
     except (ValueError, TypeError, ValidationError) as exc:
         request.session.modified = False
         request.session._skip_response_save = True
         return JsonResponse({"error": str(exc), "pending_action": pending}, status=400)
-    except (SessionConflict, SessionUnavailable, DatabaseError):
+    except (SessionConflict, SessionUnavailable):
         return _conflict(request)
+    except DatabaseError as exc:
+        return _database_failure(request, exc)
     return JsonResponse({"ok": True, "result": result, "message": messages[-1]})
 
 

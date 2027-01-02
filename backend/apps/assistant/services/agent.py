@@ -55,7 +55,7 @@ def _enabled_definitions(permissions):
 
 def run_assistant_turn(
     message, history=None, permissions=None, *, configuration=None, think=None,
-    legacy_think=_LEGACY_SETTING,
+    legacy_think=_LEGACY_SETTING, audit_records=None, audit=None,
 ):
     """Run a turn. Write tools only produce a proposal; confirmation is a separate view action."""
     permissions = permissions or DEFAULT_PERMISSIONS
@@ -78,6 +78,9 @@ def run_assistant_turn(
 
     service = OllamaService(model=configuration["model"]) if configuration else OllamaService()
     thinking_parts, tools_used = [], []
+    # A caller-owned, safe-name/status collector retains attempted tools even
+    # when a later provider round fails. It never contains arguments or traces.
+    tool_records = audit_records if audit_records is not None else []
     for _ in range(MAX_TOOL_ROUNDS + 1):
         if configuration:
             options = {
@@ -96,25 +99,44 @@ def run_assistant_turn(
         if not result.tool_calls:
             if not result.content:
                 raise OllamaResponseError("Ollama finished without returning an answer.")
-            return {"content": result.content, "thinking": "\n\n".join(thinking_parts), "tools_used": tools_used, "pending_action": None}
+            return {"content": result.content, "thinking": "\n\n".join(thinking_parts), "tools_used": tools_used, "pending_action": None, "tool_records": tool_records}
 
         messages.append({"role": "assistant", "content": result.content, "tool_calls": result.tool_calls})
         for tool_call in result.tool_calls:
+            function = tool_call.get("function") if isinstance(tool_call, dict) else None
+            supplied_name = function.get("name") if isinstance(function, dict) else None
+            safe_name = supplied_name if isinstance(supplied_name, str) and supplied_name in (
+                READ_TOOL_NAMES | FOOD_WRITE_TOOL_NAMES
+            ) else "unavailable_tool"
+            attempt = audit.start(safe_name) if audit is not None else None
             try:
                 name, arguments = _tool_call_parts(tool_call)
                 if name not in available_names:
                     raise ValueError("That function is not enabled in Assistant Settings.")
                 if name in FOOD_WRITE_TOOL_NAMES:
                     preview = validate_food_write_tool(name, arguments)
-                    return {
-                        "content": "I've prepared a proposed Food change. Please review the details below and confirm before I make any changes.",
-                        "thinking": "\n\n".join(thinking_parts),
-                        "tools_used": [name],
-                        "pending_action": {"name": name, "arguments": arguments, "preview": preview},
-                    }
-                tool_result = execute_food_tool(name, arguments)
+                    status = "proposed"
+                else:
+                    tool_result = execute_food_tool(name, arguments)
+                    status = "succeeded"
+            except (ValueError, TypeError) as exc:
+                status = "failed"
+                messages.append({"role": "tool", "content": json.dumps({"error": str(exc)}, ensure_ascii=False)})
+            if audit is not None and status != "proposed":
+                audit.finish(attempt, status)
+            tool_records.append({"name": safe_name, "status": status})
+            if status == "proposed":
+                proposal_result = {
+                    "content": "I've prepared a proposed Food change. Please review the details below and confirm before I make any changes.",
+                    "thinking": "\n\n".join(thinking_parts),
+                    "tools_used": [name],
+                    "pending_action": {"name": name, "arguments": arguments, "preview": preview},
+                    "tool_records": tool_records,
+                }
+                if audit is not None:
+                    proposal_result["proposal_audit_id"] = attempt
+                return proposal_result
+            if status == "succeeded":
                 tools_used.append(name)
                 messages.append({"role": "tool", "content": json.dumps(tool_result, ensure_ascii=False)})
-            except (ValueError, TypeError) as exc:
-                messages.append({"role": "tool", "content": json.dumps({"error": str(exc)}, ensure_ascii=False)})
     raise OllamaResponseError("The assistant requested too many consecutive tool operations. Please try a more specific question.")

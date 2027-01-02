@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .render_options import require_external_graphics_enabled
+
 GRAPHICS_ROOT = Path(__file__).resolve().parents[4] / 'graphics'
 RENDER_TIMEOUT_SECONDS = 10 * 60
 MAX_DIAGNOSTIC_CHARACTERS = 2000
@@ -146,6 +148,7 @@ def _render_environment(renderer, node, package_root, temporary_home, browser):
 
 
 def _run(command, renderer, cwd, environment):
+    require_external_graphics_enabled()
     try:
         result = subprocess.run(
             command,
@@ -211,6 +214,7 @@ def _validate_request(preset_id, slot, duration_seconds, output_path):
 
 def render_graphic(*, preset_id: str, slot: str, duration_seconds: int, output_path: Path) -> None:
     """Render a fixed, silent graphics preset using its project-local Node CLI."""
+    require_external_graphics_enabled()
     staging_directory, output_path = _validate_request(
         preset_id, slot, duration_seconds, output_path
     )

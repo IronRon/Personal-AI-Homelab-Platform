@@ -15,6 +15,12 @@
       {% if user.is_authenticated and user.is_active and user.is_superuser %}
       <a href="{{ diagnostics_url }}"{% if request.path == diagnostics_url %} aria-current="page"{% elif request.path|slice:":13" == "/diagnostics/" %} aria-current="location"{% endif %}>Diagnostics</a>
       {% endif %}
+      {% if user.is_authenticated and user.is_active %}
+      <form method="post" action="{% url 'owner_logout' %}">
+        {% csrf_token %}
+        <button type="submit" class="button secondary">Sign out</button>
+      </form>
+      {% endif %}
     </nav>
   </details>
 </aside>

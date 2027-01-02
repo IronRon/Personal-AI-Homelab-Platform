@@ -121,6 +121,17 @@
         <div class="model-label" id="applied-config">Applied: <strong>{% if configuration %}{{ configuration.profile_name }} · {{ configuration.model }}{% else %}Legacy default · {{ ollama_model }}{% endif %}</strong></div>
         <button class="subtle-button" type="button" id="new-chat-button">＋ New conversation</button>
       </div>
+      <section class="config-controls" aria-label="Saved conversations">
+        <div class="config-row">
+          <label for="saved-conversation">Conversation <select id="saved-conversation"><option value="">Legacy browser-session chat</option></select></label>
+          <button type="button" class="subtle-button" id="refresh-conversations">Refresh saved list</button>
+          <button type="button" class="subtle-button" id="create-saved-conversation">Create saved conversation</button>
+          <button type="button" class="subtle-button" id="adopt-session-history">Save this session's legacy history</button>
+          <button type="button" class="subtle-button" id="interrupt-saved-turn" hidden>Interrupt saved turn</button>
+        </div>
+        <p class="config-note" role="status" id="saved-conversation-status">Legacy chat stays in this session until explicitly saved. Saved conversations are shared across your owner sessions; permissions and model configuration remain session-specific.</p>
+        <details id="saved-proposal-history" hidden><summary>Saved Food proposal outcomes</summary><pre id="saved-proposal-outcomes" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></details>
+      </section>
       <section class="config-controls" aria-label="Profile and model">
         <div class="config-row">
           <label for="profile-select">Saved profile <select id="profile-select"><option value="">Session model (no profile)</option></select></label>
@@ -246,6 +257,165 @@
   const quickPrompts = document.getElementById("quick-prompts");
   const errorBanner = document.getElementById("error-banner");
   const reasoningContent = document.getElementById("reasoning-content");
+  const savedSelect = document.getElementById("saved-conversation");
+  const savedStatus = document.getElementById("saved-conversation-status");
+  const savedBase = "{% url 'assistant_persistent:conversations' %}";
+  const proposalBase = savedBase.replace(/conversations\/$/, "proposals/");
+  let savedId = new URLSearchParams(location.search).get("conversation") || "";
+  let savedVersion = null;
+  let savedLoadGeneration = 0;
+  let savedListGeneration = 0;
+  let savedStatusRevision = 0;
+  let savedProposalDecisionPending = false;
+  let savedAttempt = null;
+  let savedAttemptStorageError = false;
+  function savedAttemptKey(id) { return `assistant.saved-send.${id}`; }
+  function readSavedAttempt() {
+    if (!savedId) return;
+    try {
+      const raw = sessionStorage.getItem(savedAttemptKey(savedId));
+      if (!raw) return;
+      const attempt = JSON.parse(raw);
+      if (typeof attempt.message !== "string" || !attempt.message.trim() ||
+          !Number.isSafeInteger(attempt.version) || attempt.version < 0 ||
+          typeof attempt.request_id !== "string" ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(attempt.request_id)) {
+        throw new Error("Invalid saved request.");
+      }
+      savedAttempt = {message:attempt.message, version:attempt.version, request_id:attempt.request_id};
+      input.value = savedAttempt.message;
+    } catch (_) {
+      savedAttemptStorageError = true;
+    }
+  }
+  function storeSavedAttempt(id, attempt) {
+    sessionStorage.setItem(savedAttemptKey(id), JSON.stringify(attempt));
+  }
+  function clearSavedAttempt(id) {
+    sessionStorage.removeItem(savedAttemptKey(id));
+    if (savedId === id) savedAttempt = null;
+  }
+  function apiMessage(data, fallback) { return typeof data.error === "string" ? data.error : data.error?.message || fallback; }
+  async function savedRequest(url, body) {
+    const response = await fetch(url, {method: body ? "POST" : "GET", credentials:"same-origin",
+      headers: body ? {"X-CSRFToken":csrfToken, "Content-Type":"application/json"} : {},
+      ...(body ? {body:JSON.stringify(body)} : {})});
+    let data;
+    try { data = await response.json(); }
+    catch (_) { throw new Error("The saved conversation response could not be read."); }
+    if (!response.ok) {
+      const error = new Error(data.data?.status
+        ? `Food proposal ${data.data.status}. Refresh the saved conversation to see its current state; nothing new was applied.`
+        : apiMessage(data, "Saved conversation request failed. Refresh to check its state."));
+      error.code = data.error?.code;
+      error.terminal = data.error?.terminal === true;
+      throw error;
+    }
+    return data;
+  }
+  function chooseSaved(id) {
+    const url = new URL(location.href);
+    if (id) url.searchParams.set("conversation", id); else url.searchParams.delete("conversation");
+    location.assign(url);
+  }
+  async function refreshSavedList() {
+    const listGeneration = ++savedListGeneration;
+    const loadGeneration = savedLoadGeneration;
+    const statusRevision = savedStatusRevision;
+    if (!savedId) savedStatus.textContent = "Loading saved conversations…";
+    try {
+      let url = savedBase;
+      const rows = [];
+      do {
+        const result = await savedRequest(url);
+        rows.push(...result.data);
+        url = result.next ? `${savedBase}?before=${encodeURIComponent(result.next)}` : null;
+      } while (url);
+      if (listGeneration !== savedListGeneration) return;
+      savedSelect.replaceChildren(new Option("Legacy browser-session chat", ""));
+      rows.forEach(row => savedSelect.add(new Option(`${row.title} · ${row.id.slice(0,8)}`, row.id)));
+      if (savedId && !rows.some(row => row.id === savedId)) {
+        savedSelect.add(new Option(`Saved conversation · ${savedId.slice(0,8)}`, savedId));
+      }
+      savedSelect.value = savedId;
+      if (!savedId) savedStatus.textContent = "Legacy history is not automatically imported.";
+    } catch (error) {
+      if (listGeneration === savedListGeneration && loadGeneration === savedLoadGeneration &&
+          statusRevision === savedStatusRevision) savedStatus.textContent = error.message;
+    }
+  }
+  async function loadSaved() {
+    if (!savedId) return;
+    const id = savedId;
+    const generation = ++savedLoadGeneration;
+    const isCurrent = () => savedId === id && generation === savedLoadGeneration;
+    savedStatusRevision++;
+    savedVersion = null;
+    input.disabled = sendButton.disabled = true;
+    quickPrompts.querySelectorAll("button").forEach(button => { button.disabled = true; });
+    setProposalBusy(chatLog.querySelector("[data-pending-action]"), true);
+    document.getElementById("interrupt-saved-turn").hidden = true;
+    savedStatus.textContent = "Loading saved conversation…";
+    try {
+      const result = await savedRequest(`${savedBase}${id}/`);
+      if (!isCurrent()) return;
+      if (!Number.isSafeInteger(result.data.version) || result.data.version < 0) {
+        throw new Error("The saved conversation version is unavailable. Refresh the saved list to try again.");
+      }
+      const rows = [];
+      let url = `${savedBase}${id}/history/`;
+      do {
+        const page = await savedRequest(url);
+        if (!isCurrent()) return;
+        if (page.version !== result.data.version) {
+          throw new Error("The saved conversation changed while loading. Refresh the saved list to try again.");
+        }
+        rows.push(...page.data);
+        url = page.next ? `${savedBase}${id}/history/?after=${page.next}` : null;
+      } while (url);
+      savedVersion = result.data.version;
+      chatLog.replaceChildren();
+      rows.forEach(renderMessage);
+      showWelcomeIfEmpty();
+      const proposal = result.data.proposals.find(p => p.status === "pending");
+      showPendingAction(proposal ? {...proposal, proposal_id:proposal.id} : null);
+      if (savedProposalDecisionPending || isSending) setProposalBusy(chatLog.querySelector("[data-pending-action]"), true);
+      document.getElementById("saved-proposal-history").hidden = !result.data.proposals.length;
+      document.getElementById("saved-proposal-outcomes").textContent = result.data.proposals.map(p =>
+        `${p.name}: ${p.status} (${p.outcome || "awaiting owner review"}); expires ${p.expires_at}\n${p.events.map(e => e.kind).join(" → ")}`
+      ).join("\n\n");
+      savedStatusRevision++;
+      savedStatus.textContent = `Saved conversation ${id}; version ${savedVersion}. Full history is saved; the last 40 user/assistant messages enter model context. Refresh before continuing if another session changed it. Configure this session's model/profile in legacy mode first; saved mode uses that preference and disables Apply and thinking overrides.`;
+      document.getElementById("interrupt-saved-turn").hidden = result.data.turn_state !== "running";
+      document.getElementById("apply-config").disabled = true;
+      document.getElementById("thinking-select").disabled = true;
+    } catch (error) {
+      if (!isCurrent()) return;
+      savedVersion = null;
+      showPendingAction(null);
+      input.disabled = sendButton.disabled = true;
+      quickPrompts.querySelectorAll("button").forEach(button => { button.disabled = true; });
+      document.getElementById("saved-proposal-history").hidden = true;
+      savedStatusRevision++;
+      savedStatus.textContent = error.message;
+    }
+  }
+  savedSelect.addEventListener("change", () => chooseSaved(savedSelect.value));
+  document.getElementById("refresh-conversations").addEventListener("click", async () => { await refreshSavedList(); await loadSaved(); });
+  document.getElementById("create-saved-conversation").addEventListener("click", async () => {
+    try { chooseSaved((await savedRequest(savedBase, {})).data.id); }
+    catch (error) { savedStatus.textContent = error.message; }
+  });
+  document.getElementById("adopt-session-history").addEventListener("click", async () => {
+    if (!confirm("Move this session's legacy history and pending Food proposal into one saved conversation? This is done once per session and never applies a Food change.")) return;
+    try { chooseSaved((await savedRequest(`${savedBase}adopt/`, {confirm:true})).data.id); }
+    catch (error) { savedStatus.textContent = error.message; }
+  });
+  document.getElementById("interrupt-saved-turn").addEventListener("click", async () => {
+    if (!savedId || savedVersion === null || !confirm("Interrupt this saved conversation's active turn? Its delayed answer will be discarded; history stays saved.")) return;
+    try { await savedRequest(`${savedBase}${savedId}/interrupt/`, {version:savedVersion}); await loadSaved(); }
+    catch (error) { savedStatus.textContent = error.message; }
+  });
   const readEnabled = document.getElementById("read-enabled");
   const writeEnabled = document.getElementById("write-enabled");
   const saveSettingsButton = document.getElementById("save-settings-button");
@@ -841,6 +1011,7 @@
     heading.textContent = "Review proposed Food change";
     const note = document.createElement("p");
     note.textContent = `Function: ${action.name}. Nothing has been changed yet.`;
+    if (action.expires_at) note.textContent += ` Expires: ${action.expires_at}.`;
     const preview = document.createElement("pre");
     preview.textContent = JSON.stringify(action.preview || action.arguments || {}, null, 2);
     const actions = document.createElement("div");
@@ -863,10 +1034,12 @@
     if (pendingAction) {
       const lastAssistant = [...chatLog.querySelectorAll(".chat-message.assistant")].at(-1);
       if (lastAssistant) lastAssistant.querySelector(".message-body").append(makePendingActionCard(pendingAction));
+      else chatLog.append(makePendingActionCard(pendingAction));
     }
-    input.disabled = Boolean(pendingAction);
-    sendButton.disabled = Boolean(pendingAction);
-    quickPrompts.querySelectorAll("button").forEach(button => { button.disabled = Boolean(pendingAction); });
+    const disabled = isSending || savedAttemptStorageError || Boolean(pendingAction && !savedAttempt);
+    input.disabled = disabled;
+    sendButton.disabled = disabled;
+    quickPrompts.querySelectorAll("button").forEach(button => { button.disabled = disabled; });
   }
 
   function isCurrentProposal(proposalId) {
@@ -900,9 +1073,17 @@
     const card = chatLog.querySelector("[data-pending-action]");
     const button = card && card.querySelector(".confirm-button");
     const proposalId = pendingAction && pendingAction.proposal_id;
-    if (!isCurrentProposal(proposalId) || !button || button.disabled) return;
+    if (!isCurrentProposal(proposalId) || !button || button.disabled || (savedId && savedProposalDecisionPending)) return;
     setProposalBusy(card, true);
+    let savedDecision = false;
     try {
+      if (savedId) {
+        savedDecision = savedProposalDecisionPending = true;
+        await savedRequest(`${proposalBase}${proposalId}/confirm/`, {conversation_id:savedId, version:savedVersion, confirm:true});
+        clearProposalError(proposalId);
+        await loadSaved();
+        return;
+      }
       const response = await fetch("{% url 'assistant_confirm_food_action' %}", {method:"POST", headers:{"X-CSRFToken":csrfToken, "Content-Type":"application/json"}, credentials:"same-origin", body:JSON.stringify({proposal_id:proposalId})});
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "The change could not be completed.");
@@ -911,8 +1092,13 @@
       clearProposalError(proposalId);
       renderMessage(data.message);
     } catch (error) {
-      if (isCurrentProposal(proposalId)) setProposalBusy(card, false);
+      if (isCurrentProposal(proposalId) && (!savedId || savedVersion !== null)) setProposalBusy(card, false);
       showProposalError(error.message, "food-confirm", proposalId);
+    } finally {
+      if (savedDecision) {
+        savedProposalDecisionPending = false;
+        if (savedVersion !== null && isCurrentProposal(proposalId)) setProposalBusy(chatLog.querySelector("[data-pending-action]"), false);
+      }
     }
   }
 
@@ -920,9 +1106,17 @@
     const card = chatLog.querySelector("[data-pending-action]");
     const button = card && card.querySelector(".cancel-button");
     const proposalId = pendingAction && pendingAction.proposal_id;
-    if (!isCurrentProposal(proposalId) || !button || button.disabled) return;
+    if (!isCurrentProposal(proposalId) || !button || button.disabled || (savedId && savedProposalDecisionPending)) return;
     setProposalBusy(card, true);
+    let savedDecision = false;
     try {
+      if (savedId) {
+        savedDecision = savedProposalDecisionPending = true;
+        await savedRequest(`${proposalBase}${proposalId}/reject/`, {conversation_id:savedId, version:savedVersion});
+        clearProposalError(proposalId);
+        await loadSaved();
+        return;
+      }
       const response = await fetch("{% url 'assistant_cancel_food_action' %}", {method:"POST", headers:{"X-CSRFToken":csrfToken, "Content-Type":"application/json"}, credentials:"same-origin", body:JSON.stringify({proposal_id:proposalId})});
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not cancel the proposed change.");
@@ -930,8 +1124,13 @@
       showPendingAction(null);
       clearProposalError(proposalId);
     } catch (error) {
-      if (isCurrentProposal(proposalId)) setProposalBusy(card, false);
+      if (isCurrentProposal(proposalId) && (!savedId || savedVersion !== null)) setProposalBusy(card, false);
       showProposalError(error.message, "food-cancel", proposalId);
+    } finally {
+      if (savedDecision) {
+        savedProposalDecisionPending = false;
+        if (savedVersion !== null && isCurrentProposal(proposalId)) setProposalBusy(chatLog.querySelector("[data-pending-action]"), false);
+      }
     }
   }
 
@@ -980,15 +1179,34 @@
   }
 
   async function sendMessage(message) {
-    if (isSending || pendingAction || !message.trim()) return;
+    if (isSending || (pendingAction && !savedAttempt) || (!message.trim() && !savedAttempt)) return;
+    if (savedId && savedAttemptStorageError) {
+      showError("Saved-send recovery storage is unavailable. No message was sent.", "chat"); return;
+    }
+    if (savedId && savedVersion === null && !savedAttempt) { showError("Load the saved conversation before sending.", "chat"); return; }
+    const id = savedId;
+    if (id && savedAttempt && message !== savedAttempt.message &&
+        !confirm("A previous send has an unresolved outcome. Retry that original message? Your current edits will be kept.")) return;
+    if (id && !savedAttempt) {
+      const attempt = {message, version:savedVersion, request_id:crypto.randomUUID()};
+      try {
+        storeSavedAttempt(id, attempt);
+        savedAttempt = attempt;
+      } catch (_) {
+        showError("Saved-send recovery storage is unavailable. No message was sent.", "chat");
+        return;
+      }
+    }
+    const attempt = id ? savedAttempt : null;
     isSending = true;
     errorBanner.hidden = true;
     sendButton.disabled = true;
     newChatButton.disabled = true;
     quickPrompts.querySelectorAll("button").forEach(button => button.disabled = true);
+    if (id) setProposalBusy(chatLog.querySelector("[data-pending-action]"), true);
     const welcome = document.getElementById("welcome");
     if (welcome) welcome.remove();
-    renderMessage({role: "user", content: message});
+    if (!id) renderMessage({role: "user", content: message});
     const typing = document.createElement("div");
     typing.className = "typing";
     typing.textContent = "The local model is thinking…";
@@ -996,6 +1214,15 @@
     chatLog.scrollTop = chatLog.scrollHeight;
 
     try {
+      if (id) {
+        await savedRequest(`${savedBase}${id}/send/`, attempt);
+        clearSavedAttempt(id);
+        if (savedId !== id) return;
+        typing.remove();
+        if (input.value === attempt.message) input.value = "";
+        await loadSaved();
+        return;
+      }
       const response = await fetch("{% url 'assistant_chat_api' %}", {
         method: "POST",
         headers: {
@@ -1015,14 +1242,42 @@
       input.value = "";
     } catch (error) {
       typing.remove();
-      showError(error.message || "Something went wrong.", "chat");
+      if (savedId !== id) return;
+      const terminalFailure = id && (
+        (error.terminal && ["provider_failed", "turn_failed"].includes(error.code)) ||
+        ["request_failed", "request_interrupted"].includes(error.code)
+      );
+      const archived = id && error.terminal && error.code === "conversation_archived";
+      if (id && (archived || terminalFailure || ["request_failed", "request_interrupted",
+                                    "request_conflict", "version_conflict"].includes(error.code))) {
+        try {
+          clearSavedAttempt(id);
+          await loadSaved();
+        } catch (_) {
+          showError("Could not clear the previous send. Retry it before sending another message.", "chat");
+          return;
+        }
+      }
+      showError(archived && !savedAttempt
+        ? "This conversation is archived. No message was sent; your draft was preserved."
+        : terminalFailure && !savedAttempt
+        ? "The previous send failed or was interrupted. Your draft was preserved; send again to start a new request."
+        : id && savedAttempt
+        ? `${error.message || "The send outcome is unknown."} Retry the original message or refresh; it will keep the same request ID.`
+        : error.message || "Something went wrong.", "chat");
     } finally {
       isSending = false;
-      sendButton.disabled = Boolean(pendingAction);
-      input.disabled = Boolean(pendingAction);
+      if (savedId !== id) return;
+      const chatDisabled = savedAttemptStorageError || Boolean(pendingAction && !savedAttempt) ||
+        Boolean(savedId && savedVersion === null && !savedAttempt);
+      sendButton.disabled = chatDisabled;
+      input.disabled = chatDisabled;
       newChatButton.disabled = false;
-      quickPrompts.querySelectorAll("button").forEach(button => { button.disabled = Boolean(pendingAction); });
-      if (!pendingAction) input.focus();
+      if (id && !savedProposalDecisionPending && savedVersion !== null) {
+        setProposalBusy(chatLog.querySelector("[data-pending-action]"), false);
+      }
+      quickPrompts.querySelectorAll("button").forEach(button => { button.disabled = chatDisabled; });
+      if (!chatDisabled) input.focus();
       showWelcomeIfEmpty();
     }
   }
@@ -1051,6 +1306,11 @@
 
   newChatButton.addEventListener("click", async () => {
     if (isSending) return;
+    if (savedId) {
+      try { chooseSaved((await savedRequest(savedBase, {})).data.id); }
+      catch (error) { showError(error.message, "new-conversation"); }
+      return;
+    }
     if (pendingAction && !confirm("Starting a new conversation will discard the pending Food proposal. Continue?")) return;
     try {
       const response = await fetch("{% url 'assistant_new_conversation' %}", {
@@ -1081,6 +1341,16 @@
   } catch (_) {
     showWelcomeIfEmpty();
   }
+  if (savedId) {
+    readSavedAttempt();
+    if (savedAttemptStorageError) showError("Saved-send recovery storage is unavailable. No message can be sent.", "chat");
+    chatLog.replaceChildren();
+    input.disabled = sendButton.disabled = true;
+    savedStatus.textContent = "Loading saved conversation…";
+    loadSaved();
+  }
+  // No provider call: this loads only owner-scoped persistent summaries.
+  refreshSavedList();
 })();
 </script>
 {% endblock %}

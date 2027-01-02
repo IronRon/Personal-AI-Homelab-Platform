@@ -10,10 +10,12 @@ from django.utils import timezone
 
 from apps.food.models import FoodItem
 from apps.assistant.services.ollama import OllamaTimeoutError
+from apps.assistant.services.food_write_tools import validate_food_write_tool
 from apps.core.session_backend import SessionStore
+from apps.core.owner_test_support import OwnerClient as Client, OwnerTransactionTestCase
 
 
-class AssistantIsolationTests(TransactionTestCase):
+class AssistantIsolationTests(OwnerTransactionTestCase):
     def setUp(self):
         self.client = Client()
         session = self.client.session
@@ -24,7 +26,9 @@ class AssistantIsolationTests(TransactionTestCase):
         session["assistant_pending_food_action"] = {
             "proposal_id": "proposal-a", "name": "create_food_item",
             "arguments": {"name": "Synthetic item", "item_type": "ingredient", "nutrition_basis_unit": "g"},
-            "preview": {"name": "Synthetic item"},
+            "preview": validate_food_write_tool("create_food_item", {
+                "name": "Synthetic item", "item_type": "ingredient", "nutrition_basis_unit": "g",
+            }),
         }
         session.save()
 
@@ -111,7 +115,7 @@ class AssistantIsolationTests(TransactionTestCase):
         self.assertEqual(self.client.session["assistant_pending_food_action"]["proposal_id"], "proposal-a")
 
     def test_confirmation_still_requires_csrf(self):
-        client = Client(enforce_csrf_checks=True)
+        client = Client(enforce_csrf_checks=True, authenticate=False)
         client.cookies[settings.SESSION_COOKIE_NAME] = self.client.cookies[settings.SESSION_COOKIE_NAME].value
         response = client.post(
             reverse("assistant_confirm_food_action"),
@@ -135,7 +139,7 @@ class AssistantIsolationTests(TransactionTestCase):
             return original(store)
 
         def confirm():
-            client = Client()
+            client = Client(authenticate=False)
             client.cookies[settings.SESSION_COOKIE_NAME] = cookie
             responses.append(client.post(
                 reverse("assistant_confirm_food_action"),
@@ -186,7 +190,7 @@ class AssistantIsolationTests(TransactionTestCase):
             return {"content": "stale", "thinking": "", "tools_used": []}
 
         def run_chat():
-            client = Client()
+            client = Client(authenticate=False)
             client.cookies[settings.SESSION_COOKIE_NAME] = cookie
             responses.append(client.post(
                 reverse("assistant_chat_api"),
@@ -223,7 +227,7 @@ class AssistantIsolationTests(TransactionTestCase):
             }}
 
         def run_chat():
-            client = Client()
+            client = Client(authenticate=False)
             client.cookies[settings.SESSION_COOKIE_NAME] = cookie
             responses.append(client.post(
                 reverse("assistant_chat_api"),
